@@ -48,6 +48,14 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
           @update:state="(state) => setState(i, state)"
         />
       </div>
+      <SecretPicker
+        v-if="pickerShown"
+        consumer-type="ai_toolset"
+        :consumer-id="consumerId"
+        require-manage
+        :data-test="`ai-toolset-header-${i}-secret-picker`"
+        @pick="(item: SecretPickerItem) => pickIntoHeader(i, item)"
+      />
       <OButton
         variant="ghost-destructive"
         size="sm"
@@ -76,13 +84,21 @@ import OFormInput from "@/lib/forms/Input/OFormInput.vue";
 import OFormSecretInput from "@/lib/forms/SecretInput/OFormSecretInput.vue";
 import type { SecretInputState } from "@/lib/forms/SecretInput/OSecretInput.types";
 import { useI18nTyped } from "@/types/i18n";
+import type { SecretPickerItem } from "@/services/secrets";
+import SecretPicker from "@/views/Secrets/SecretPicker.vue";
+import { refText } from "@/views/Secrets/secretRefs";
 
 import type { SecretRow } from "./AssistantToolsetForm.schema";
 
-const props = defineProps<{
-  form: FormContextValue;
-  rows: SecretRow[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    form: FormContextValue;
+    rows: SecretRow[];
+    pickerShown?: boolean;
+    consumerId?: string;
+  }>(),
+  { pickerShown: false, consumerId: "" },
+);
 
 const { t } = useI18nTyped();
 
@@ -95,5 +111,12 @@ function setState(i: number, state: SecretInputState) {
   props.form.setFieldValue(`mcp.headers[${i}].state`, state);
   const stored = props.rows[i]?.stored;
   if (state === "unchanged" && stored) props.form.setFieldValue(`mcp.headers[${i}].key`, stored);
+}
+function pickIntoHeader(i: number, item: SecretPickerItem) {
+  const row = props.rows[i];
+  if (!row) return;
+  const current = row.state === "unchanged" ? "" : (row.value ?? "");
+  if (row.state === "unchanged") props.form.setFieldValue(`mcp.headers[${i}].state`, "replacing");
+  props.form.setFieldValue(`mcp.headers[${i}].value`, `${current}${refText(item.kind, item.name)}`);
 }
 </script>
