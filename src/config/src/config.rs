@@ -169,7 +169,17 @@ pub type RwBTreeMap<K, V> = tokio::sync::RwLock<BTreeMap<K, V>>;
 // 166: add branched_from to ai_chat_sessions.
 // 167: add approval_scope to ai_actions.
 // 168: add oncall_policies.saved_by_person, set once a person saves the ladder.
-pub const DB_SCHEMA_VERSION: u64 = 168;
+// 169: create rca_delivery_obligations, the delivery each run owes its on-call records.
+// 170: add incident_events.seq, raised by every write of an incident's timeline.
+// 171: add the Phase 1 Incidents v2 columns and indexes of alert_incidents.
+// 172: create rca_skipped_pages, add rca_runs.run_number and fenced, and add
+//      service_streams.streams_cut, recomputed once for existing rows.
+// 173: create incident_contexts and incident_declare_keys.
+// 174: reserved for incident_links (held slice).
+// 175: create incident_recovery_checks.
+// 176: create rca_feedback.
+// 177: add the on-call delivery claim token.
+pub const DB_SCHEMA_VERSION: u64 = 177;
 pub const DB_SCHEMA_KEY: &str = "/db_schema_version/";
 
 // global version variables
