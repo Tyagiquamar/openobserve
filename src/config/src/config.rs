@@ -173,7 +173,8 @@ pub type RwBTreeMap<K, V> = tokio::sync::RwLock<BTreeMap<K, V>>;
 // 170: create autoresolve_corrections, and add plan_corrections, person_verdict and
 //      added_connections to autoresolve_runs.
 // 171: add autoresolve_runs.plan_history.
-pub const DB_SCHEMA_VERSION: u64 = 171;
+// 172: add incident_id to autoresolve_runs, with one live run per incident.
+pub const DB_SCHEMA_VERSION: u64 = 172;
 pub const DB_SCHEMA_KEY: &str = "/db_schema_version/";
 
 // global version variables
