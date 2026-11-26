@@ -172,7 +172,7 @@ pub async fn create_runtime_env(trace_id: &str, memory_limit: usize) -> Result<R
 
     let memory_size = std::cmp::max(DATAFUSION_MIN_MEM, memory_limit);
     let mem_pool =
-        super::MemoryPoolType::from_str(&cfg.memory.datafusion_pool_type).map_err(|e| {
+        super::MemoryPoolType::from_str(&cfg.memory.datafusion.pool_type).map_err(|e| {
             DataFusionError::Execution(format!("Invalid datafusion memory pool type: {e}"))
         })?;
     let memory_pool = match mem_pool {

@@ -213,11 +213,7 @@ impl TantivyResultCache {
 
 impl Default for TantivyResultCache {
     fn default() -> Self {
-        Self::new(
-            config::get_config()
-                .memory
-                .inverted_index_result_cache_max_entries,
-        )
+        Self::new(config::get_config().memory.index.result_cache_max_entries)
     }
 }
 

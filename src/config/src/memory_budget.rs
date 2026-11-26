@@ -13,7 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::sync::Arc;
+use std::{collections::HashMap, fmt, sync::Arc};
+
+use serde::Serialize;
 
 use crate::{
     config::{Config, get_config},
@@ -21,8 +23,14 @@ use crate::{
     utils::size::bytes_to_human_readable,
 };
 
+/// Each DataFusion pool needs at least this much to run a query or a merge.
+pub const MIN_POOL_SIZE: usize = 256 * 1024 * 1024;
+const MAX_RATIO: u32 = 100;
+const MAX_BUDGET_PERCENT: usize = 200;
+const MB: usize = 1024 * 1024;
+
 /// Every memory consumer whose size is derived from node memory; sizes are read only from here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum MemoryConsumer {
     MemTable,
     DataFusionPool,
@@ -36,6 +44,7 @@ pub enum MemoryConsumer {
 }
 
 impl MemoryConsumer {
+    /// In declaration order, so `consumer as usize` indexes it.
     pub const ALL: [MemoryConsumer; 9] = [
         MemoryConsumer::MemTable,
         MemoryConsumer::DataFusionPool,
@@ -49,14 +58,25 @@ impl MemoryConsumer {
     ];
 
     pub fn spec(self) -> ConsumerSpec {
+        let spec = ConsumerSpec {
+            name: "",
+            default_ratio: DefaultRatio::Fixed(5),
+            enabled_on: EnabledOn::Querier,
+            scope: Scope::Process,
+            required: false,
+            ratio_env: "",
+            legacy_env: "",
+            legacy_off_below_mb: 0,
+        };
         match self {
             MemoryConsumer::MemTable => ConsumerSpec {
                 name: "memtable",
                 default_ratio: DefaultRatio::Fixed(80),
                 enabled_on: EnabledOn::Ingester,
-                scope: Scope::Process,
+                required: true,
                 ratio_env: "ZO_MEMORY_RATIO_MEMTABLE",
                 legacy_env: "ZO_MEM_TABLE_MAX_SIZE",
+                ..spec
             },
             MemoryConsumer::DataFusionPool => ConsumerSpec {
                 name: "datafusion_pool",
@@ -66,64 +86,59 @@ impl MemoryConsumer {
                 },
                 enabled_on: EnabledOn::QueryOrMerge,
                 scope: Scope::PerPool,
+                required: true,
                 ratio_env: "ZO_MEMORY_RATIO_DATAFUSION_POOL",
                 legacy_env: "ZO_MEMORY_CACHE_DATAFUSION_MAX_SIZE",
+                ..spec
             },
             MemoryConsumer::FileMemoryCache => ConsumerSpec {
                 name: "file_memory_cache",
                 default_ratio: DefaultRatio::Fixed(50),
                 enabled_on: EnabledOn::FileMemoryCacheSwitch,
-                scope: Scope::Process,
                 ratio_env: "ZO_MEMORY_RATIO_FILE_MEMORY_CACHE",
                 legacy_env: "ZO_MEMORY_CACHE_MAX_SIZE",
+                ..spec
             },
             MemoryConsumer::FileStatCache => ConsumerSpec {
                 name: "file_stat_cache",
-                default_ratio: DefaultRatio::Fixed(5),
-                enabled_on: EnabledOn::Querier,
-                scope: Scope::Process,
                 ratio_env: "ZO_MEMORY_RATIO_FILE_STAT_CACHE",
                 legacy_env: "ZO_DATAFUSION_FILE_STAT_CACHE_MAX_SIZE",
+                ..spec
             },
             MemoryConsumer::MetricsBlocksCache => ConsumerSpec {
                 name: "metrics_blocks_cache",
-                default_ratio: DefaultRatio::Fixed(5),
-                enabled_on: EnabledOn::Querier,
-                scope: Scope::Process,
                 ratio_env: "ZO_MEMORY_RATIO_METRICS_BLOCKS_CACHE",
                 legacy_env: "ZO_METRICS_BLOCKS_CACHE_MAX_SIZE",
+                legacy_off_below_mb: 10,
+                ..spec
             },
             MemoryConsumer::IndexFooterCache => ConsumerSpec {
                 name: "index_footer_cache",
-                default_ratio: DefaultRatio::Fixed(5),
                 enabled_on: EnabledOn::QuerierOrCompactor,
-                scope: Scope::Process,
                 ratio_env: "ZO_MEMORY_RATIO_INDEX_FOOTER_CACHE",
                 legacy_env: "ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE",
+                ..spec
             },
             MemoryConsumer::LabelCache => ConsumerSpec {
                 name: "label_cache",
-                default_ratio: DefaultRatio::Fixed(5),
-                enabled_on: EnabledOn::Querier,
-                scope: Scope::Process,
                 ratio_env: "ZO_MEMORY_RATIO_LABEL_CACHE",
                 legacy_env: "ZO_METRICS_LABEL_CACHE_MAX_SIZE",
+                ..spec
             },
             MemoryConsumer::BloomFooterCache => ConsumerSpec {
                 name: "bloom_footer_cache",
                 default_ratio: DefaultRatio::Fixed(1),
-                enabled_on: EnabledOn::Querier,
-                scope: Scope::Process,
                 ratio_env: "ZO_MEMORY_RATIO_BLOOM_FOOTER_CACHE",
                 legacy_env: "ZO_BLOOM_FOOTER_CACHE_MAX_SIZE",
+                ..spec
             },
             MemoryConsumer::MetricsResultCache => ConsumerSpec {
                 name: "metrics_result_cache",
                 default_ratio: DefaultRatio::Fixed(1),
                 enabled_on: EnabledOn::QuerierOrScheduler,
-                scope: Scope::Process,
                 ratio_env: "ZO_MEMORY_RATIO_METRICS_RESULT_CACHE",
                 legacy_env: "ZO_METRICS_RESULT_CACHE_MAX_SIZE",
+                ..spec
             },
         }
     }
@@ -133,22 +148,36 @@ impl MemoryConsumer {
     }
 }
 
-/// How one consumer is registered; ratios and `ratio_env` are not read until the ratio model.
+/// How one consumer is registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsumerSpec {
     pub name: &'static str,
     pub default_ratio: DefaultRatio,
     pub enabled_on: EnabledOn,
     pub scope: Scope,
+    /// The node cannot work without it where `enabled_on` holds, so ratio 0 fails startup.
+    pub required: bool,
     pub ratio_env: &'static str,
-    /// The MB setting the consumer reads today.
+    /// The deprecated MB setting, converted to a ratio when the ratio env is unset.
     pub legacy_env: &'static str,
+    /// A legacy value below this many MB turns the consumer off, as its env help documents.
+    pub legacy_off_below_mb: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultRatio {
     Fixed(u32),
     ByIngester { ingester: u32, other: u32 },
+}
+
+impl DefaultRatio {
+    pub fn resolve(self, roles: NodeRoles) -> u32 {
+        match self {
+            DefaultRatio::Fixed(ratio) => ratio,
+            DefaultRatio::ByIngester { ingester, .. } if roles.ingester => ingester,
+            DefaultRatio::ByIngester { other, .. } => other,
+        }
+    }
 }
 
 /// Which nodes can fill the consumer, from the code paths that insert into it.
@@ -164,6 +193,23 @@ pub enum EnabledOn {
     QueryOrMerge,
     /// `ZO_MEMORY_CACHE_ENABLED`, on the nodes that lead or serve searches.
     FileMemoryCacheSwitch,
+}
+
+impl EnabledOn {
+    pub fn holds(self, roles: NodeRoles, file_cache_switch: bool) -> bool {
+        match self {
+            EnabledOn::Ingester => roles.ingester,
+            EnabledOn::Querier => roles.querier,
+            EnabledOn::QuerierOrCompactor => roles.querier || roles.compactor,
+            EnabledOn::QuerierOrScheduler => roles.querier || roles.scheduler,
+            EnabledOn::QueryOrMerge => {
+                roles.ingester || roles.querier || roles.compactor || roles.scheduler
+            }
+            EnabledOn::FileMemoryCacheSwitch => {
+                file_cache_switch && (roles.querier || roles.scheduler)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +230,14 @@ pub struct NodeRoles {
 }
 
 impl NodeRoles {
+    pub const INGESTER_ONLY: NodeRoles = NodeRoles {
+        ingester: true,
+        querier: false,
+        compactor: false,
+        scheduler: false,
+        compactor_only: false,
+    };
+
     pub fn new(roles: &[Role]) -> Self {
         let all = roles.contains(&Role::All);
         Self {
@@ -195,8 +249,8 @@ impl NodeRoles {
         }
     }
 
-    fn parse(node_role: &str) -> Self {
-        // check_memory_config already panics on an invalid role, so none is dropped here
+    pub fn parse(node_role: &str) -> Self {
+        // check_common_config already panics on an invalid role, so none is dropped here
         let roles: Vec<Role> = node_role
             .split(',')
             .filter_map(|role| role.parse().ok())
@@ -205,7 +259,177 @@ impl NodeRoles {
     }
 }
 
-/// Quotas of every consumer, computed from a resolved config.
+/// What the operator set for one consumer: the ratio env as written and the legacy size in bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConsumerSetting {
+    pub ratio: String,
+    pub legacy_bytes: usize,
+}
+
+/// Everything an allocation reads; `settings` follows `MemoryConsumer::ALL`.
+#[derive(Clone, Debug)]
+pub struct BudgetInputs {
+    pub mem_total: usize,
+    pub budget_percent: usize,
+    pub node_role: String,
+    pub roles: NodeRoles,
+    pub file_cache_switch: bool,
+    pub merge_threads: usize,
+    pub pool_unbounded: bool,
+    pub settings: [ConsumerSetting; 9],
+}
+
+/// The quota of every consumer on this node, split from one budget by ratio.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Allocation {
+    mem_total: usize,
+    budget_percent: usize,
+    node_role: String,
+    pool_unbounded: bool,
+    items: Vec<AllocatedItem>,
+    warnings: Vec<String>,
+}
+
+impl Allocation {
+    /// Built by `check_memory_config`; the `EnvConfig` derive on `Memory` calls this.
+    pub fn init() -> Result<Self, &'static str> {
+        Ok(Self::default())
+    }
+
+    /// Reads no env, so it adds nothing to the env help.
+    pub fn get_help() -> HashMap<String, (String, Option<String>)> {
+        HashMap::new()
+    }
+
+    pub fn budget(&self) -> usize {
+        (self.mem_total as u128 * self.budget_percent as u128 / 100) as usize
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// `None` before `check_memory_config` ran.
+    pub fn item(&self, consumer: MemoryConsumer) -> Option<&AllocatedItem> {
+        self.items.get(consumer as usize)
+    }
+
+    /// The startup allocation list.
+    pub fn report(&self) -> String {
+        let mut lines = vec![
+            format!(
+                "Memory budget: node memory {}, budget {}% = {}, roles: {}",
+                human(self.mem_total),
+                self.budget_percent,
+                human(self.budget()),
+                self.node_role
+            ),
+            format!(
+                "  {:<22} {:<8} {:>5}  {:<8} {:>12}  scope",
+                "item", "enabled", "ratio", "source", "quota"
+            ),
+        ];
+        let mut ratio_sum = 0;
+        let mut total = 0;
+        for item in &self.items {
+            if item.enabled {
+                ratio_sum += item.ratio;
+                total += item.quota * item.pools;
+            }
+            lines.push(self.report_line(item));
+        }
+        let mem_total = self.mem_total as u128;
+        let percent = match (total as u128 * 100 + mem_total / 2).checked_div(mem_total) {
+            Some(percent) => format!("{percent}%"),
+            None => "-".to_string(),
+        };
+        lines.push(format!(
+            "  {:<22} {:<8} {:>5}  {:<8} {:>12}  {percent} of node memory",
+            "total",
+            "",
+            ratio_sum,
+            "",
+            human(total)
+        ));
+        lines.join("\n")
+    }
+
+    fn report_line(&self, item: &AllocatedItem) -> String {
+        let quota = if item.enabled {
+            human(item.quota)
+        } else {
+            "-".to_string()
+        };
+        let scope = match (item.consumer.spec().scope, item.pools) {
+            (Scope::Process, _) => "process".to_string(),
+            (Scope::PerPool, 1) => "per pool".to_string(),
+            (Scope::PerPool, pools) => format!("per pool x{pools}"),
+        };
+        let unbounded = if self.pool_unbounded && item.consumer == MemoryConsumer::DataFusionPool {
+            ", unbounded"
+        } else {
+            ""
+        };
+        format!(
+            "  {:<22} {:<8} {:>5}  {:<8} {:>12}  {scope}{unbounded}",
+            item.consumer.name(),
+            if item.enabled { "yes" } else { "no" },
+            item.ratio,
+            item.source.label(),
+            quota
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AllocatedItem {
+    pub consumer: MemoryConsumer,
+    pub enabled: bool,
+    pub ratio: u32,
+    pub source: RatioSource,
+    /// Bytes of one pool for a `PerPool` consumer; 0 when it is off.
+    pub quota: usize,
+    pub pools: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RatioSource {
+    Default,
+    RatioEnv,
+    LegacyEnv { mb: usize },
+}
+
+impl RatioSource {
+    fn label(self) -> &'static str {
+        match self {
+            RatioSource::Default => "default",
+            RatioSource::RatioEnv => "env",
+            RatioSource::LegacyEnv { .. } => "legacy",
+        }
+    }
+}
+
+/// Why startup stops, with the allocation list the operator needs to fix it.
+#[derive(Debug)]
+pub struct BudgetError {
+    pub reasons: Vec<String>,
+    pub allocation: Allocation,
+}
+
+impl fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid memory budget: {}\n{}",
+            self.reasons.join("; "),
+            self.allocation.report()
+        )
+    }
+}
+
+impl std::error::Error for BudgetError {}
+
+/// Quotas of every consumer, read from the allocation in the current config.
 pub struct MemoryBudget {
     cfg: Arc<Config>,
 }
@@ -217,114 +441,40 @@ impl MemoryBudget {
 
     /// Bytes the consumer may hold; for a `PerPool` consumer this is the size of one pool.
     pub fn quota(&self, consumer: MemoryConsumer) -> usize {
-        let memory = &self.cfg.memory;
-        match consumer {
-            MemoryConsumer::MemTable => memory.mem_table_max_size,
-            MemoryConsumer::DataFusionPool => memory.datafusion_pool_size,
-            MemoryConsumer::FileMemoryCache => memory.file_cache_max_size,
-            MemoryConsumer::FileStatCache => memory.datafusion_file_stat_cache_max_size,
-            MemoryConsumer::MetricsBlocksCache => memory.metrics_blocks_cache_max_size,
-            MemoryConsumer::IndexFooterCache => memory.inverted_index_footer_cache_max_size,
-            MemoryConsumer::LabelCache => memory.metrics_label_cache_max_size,
-            MemoryConsumer::BloomFooterCache => memory.bloom_footer_cache_max_size,
-            MemoryConsumer::MetricsResultCache => memory.metrics_result_cache_max_size,
-        }
+        self.item(consumer).map_or(0, |item| item.quota)
     }
 
     pub fn is_enabled(&self, consumer: MemoryConsumer) -> bool {
-        let roles = self.roles();
-        let on_role = match consumer.spec().enabled_on {
-            EnabledOn::Ingester => roles.ingester,
-            EnabledOn::Querier => roles.querier,
-            EnabledOn::QuerierOrCompactor => roles.querier || roles.compactor,
-            EnabledOn::QuerierOrScheduler => roles.querier || roles.scheduler,
-            EnabledOn::QueryOrMerge => {
-                roles.ingester || roles.querier || roles.compactor || roles.scheduler
-            }
-            EnabledOn::FileMemoryCacheSwitch => {
-                self.cfg.memory.file_cache_enabled && (roles.querier || roles.scheduler)
-            }
-        };
-        on_role && self.quota(consumer) > 0
+        self.item(consumer).is_some_and(|item| item.enabled)
     }
 
     /// Pools of this consumer that can be live at once: one per merge thread on a compactor-only
     /// node, whose pool size is split across them.
     pub fn pools(&self, consumer: MemoryConsumer) -> usize {
-        match consumer.spec().scope {
-            Scope::PerPool if self.roles().compactor_only => self.cfg.limit.file_merge_thread_num,
-            Scope::PerPool | Scope::Process => 1,
-        }
+        self.item(consumer).map_or(1, |item| item.pools)
     }
 
     /// Bytes the consumer counts toward the node total; zero when it is off on this node.
     pub fn limit(&self, consumer: MemoryConsumer) -> usize {
-        if self.is_enabled(consumer) {
-            self.quota(consumer) * self.pools(consumer)
-        } else {
-            0
-        }
+        self.item(consumer)
+            .filter(|item| item.enabled)
+            .map_or(0, |item| item.quota * item.pools)
     }
 
     pub fn total(&self) -> usize {
         MemoryConsumer::ALL.iter().map(|c| self.limit(*c)).sum()
     }
 
-    /// The startup allocation list; `env_set` tells whether a consumer's legacy env is set.
-    pub fn report(&self, env_set: impl Fn(&str) -> bool) -> String {
-        let mem_total = self.cfg.limit.mem_total;
-        let total = self.total();
-        let mut lines = vec![
-            format!(
-                "Memory budget: node memory {}, roles: {}",
-                bytes_to_human_readable(mem_total as f64),
-                self.cfg.common.node_role
-            ),
-            format!(
-                "  {:<22} {:<8} {:<8} {:>12}  scope",
-                "item", "enabled", "source", "quota"
-            ),
-        ];
-        for consumer in MemoryConsumer::ALL {
-            let spec = consumer.spec();
-            let enabled = self.is_enabled(consumer);
-            let quota = if enabled {
-                bytes_to_human_readable(self.quota(consumer) as f64)
-            } else {
-                "-".to_string()
-            };
-            let scope = match (spec.scope, self.pools(consumer)) {
-                (Scope::Process, _) => "process".to_string(),
-                (Scope::PerPool, 1) => "per pool".to_string(),
-                (Scope::PerPool, pools) => format!("per pool x{pools}"),
-            };
-            lines.push(format!(
-                "  {:<22} {:<8} {:<8} {:>12}  {scope}",
-                spec.name,
-                if enabled { "yes" } else { "no" },
-                if env_set(spec.legacy_env) {
-                    "env"
-                } else {
-                    "default"
-                },
-                quota,
-            ));
-        }
-        let percent = match (total as u128 * 100).checked_div(mem_total as u128) {
-            Some(percent) => format!("{percent}%"),
-            None => "-".to_string(),
-        };
-        lines.push(format!(
-            "  {:<22} {:<17} {:>12}  {percent} of node memory",
-            "total",
-            "",
-            bytes_to_human_readable(total as f64),
-        ));
-        lines.join("\n")
+    pub fn report(&self) -> String {
+        self.cfg.memory.allocation.report()
     }
 
-    fn roles(&self) -> NodeRoles {
-        NodeRoles::parse(&self.cfg.common.node_role)
+    pub fn warnings(&self) -> &[String] {
+        self.cfg.memory.allocation.warnings()
+    }
+
+    fn item(&self, consumer: MemoryConsumer) -> Option<&AllocatedItem> {
+        self.cfg.memory.allocation.item(consumer)
     }
 }
 
@@ -332,101 +482,307 @@ pub fn memory_budget() -> MemoryBudget {
     MemoryBudget::new(get_config())
 }
 
-/// True when the env var holds a non-zero value, which is what makes a legacy MB setting apply.
-pub fn env_is_set(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        let value = value.trim();
-        !value.is_empty() && value != "0"
-    })
+/// Splits the budget across the consumers enabled on this node, in proportion to their ratios.
+pub fn allocate(inputs: &BudgetInputs) -> Result<Allocation, BudgetError> {
+    let mut reasons = Vec::new();
+    if !(1..=MAX_BUDGET_PERCENT).contains(&inputs.budget_percent) {
+        reasons.push(format!(
+            "ZO_MEMORY_BUDGET_PERCENT must be 1-{MAX_BUDGET_PERCENT}, got {}",
+            inputs.budget_percent
+        ));
+    }
+    let chosen: Vec<(u32, RatioSource)> = MemoryConsumer::ALL
+        .iter()
+        .map(|&consumer| {
+            choose_ratio(consumer, &inputs.settings[consumer as usize], inputs).unwrap_or_else(
+                |reason| {
+                    reasons.push(reason);
+                    (0, RatioSource::RatioEnv)
+                },
+            )
+        })
+        .collect();
+    let allocation = split_budget(inputs, &chosen);
+    reasons.extend(check(inputs, &allocation));
+    if reasons.is_empty() {
+        Ok(allocation)
+    } else {
+        Err(BudgetError {
+            reasons,
+            allocation,
+        })
+    }
+}
+
+/// The ratio a consumer asks for and where it came from.
+fn choose_ratio(
+    consumer: MemoryConsumer,
+    setting: &ConsumerSetting,
+    inputs: &BudgetInputs,
+) -> Result<(u32, RatioSource), String> {
+    let spec = consumer.spec();
+    let ratio = setting.ratio.trim();
+    if !ratio.is_empty() {
+        return match ratio.parse::<u32>() {
+            Ok(ratio) if ratio <= MAX_RATIO => Ok((ratio, RatioSource::RatioEnv)),
+            _ => Err(format!(
+                "{} must be an integer 0-{MAX_RATIO}, got '{ratio}'",
+                spec.ratio_env
+            )),
+        };
+    }
+    if setting.legacy_bytes == 0 {
+        return Ok((
+            spec.default_ratio.resolve(inputs.roles),
+            RatioSource::Default,
+        ));
+    }
+    let mb = setting.legacy_bytes / MB;
+    Ok((
+        legacy_ratio(spec, mb, inputs.mem_total),
+        RatioSource::LegacyEnv { mb },
+    ))
+}
+
+fn split_budget(inputs: &BudgetInputs, chosen: &[(u32, RatioSource)]) -> Allocation {
+    let mut items: Vec<AllocatedItem> = MemoryConsumer::ALL
+        .iter()
+        .zip(chosen)
+        .map(|(&consumer, &(ratio, source))| {
+            let spec = consumer.spec();
+            let pools = match spec.scope {
+                Scope::PerPool if inputs.roles.compactor_only => inputs.merge_threads.max(1),
+                Scope::PerPool | Scope::Process => 1,
+            };
+            AllocatedItem {
+                consumer,
+                enabled: ratio > 0
+                    && spec
+                        .enabled_on
+                        .holds(inputs.roles, inputs.file_cache_switch),
+                ratio,
+                source,
+                quota: 0,
+                pools,
+            }
+        })
+        .collect();
+    let ratio_sum: u128 = items
+        .iter()
+        .filter(|i| i.enabled)
+        .map(|i| i.ratio as u128)
+        .sum();
+    let budget = inputs.mem_total as u128 * inputs.budget_percent as u128 / 100;
+    for item in items.iter_mut().filter(|i| i.enabled) {
+        // ratio_sum > 0 because this item is enabled with a ratio above 0
+        let share = budget * item.ratio as u128 / ratio_sum;
+        item.quota = (share / item.pools as u128) as usize;
+    }
+    let mut allocation = Allocation {
+        mem_total: inputs.mem_total,
+        budget_percent: inputs.budget_percent,
+        node_role: inputs.node_role.clone(),
+        pool_unbounded: inputs.pool_unbounded,
+        items,
+        warnings: Vec::new(),
+    };
+    allocation.warnings = warnings(inputs, &allocation);
+    allocation
+}
+
+/// The legacy MB size as a share of node memory in whole percent, within 1-100.
+fn legacy_ratio(spec: ConsumerSpec, mb: usize, mem_total: usize) -> u32 {
+    if mb < spec.legacy_off_below_mb {
+        return 0;
+    }
+    let bytes = mb as u128 * MB as u128;
+    let mem_total = mem_total.max(1) as u128;
+    ((bytes * 100 + mem_total / 2) / mem_total).clamp(1, MAX_RATIO as u128) as u32
+}
+
+fn warnings(inputs: &BudgetInputs, allocation: &Allocation) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (item, setting) in allocation.items.iter().zip(&inputs.settings) {
+        let spec = item.consumer.spec();
+        match item.source {
+            RatioSource::LegacyEnv { mb } if item.ratio == 0 => warnings.push(format!(
+                "{}={mb} MB is deprecated; below {} MB it turns {} off. Set {}=0 instead.",
+                spec.legacy_env, spec.legacy_off_below_mb, spec.name, spec.ratio_env
+            )),
+            RatioSource::LegacyEnv { mb } => warnings.push(format!(
+                "{}={mb} MB is deprecated; it is read as ratio {} (its share of node memory), \
+                 scaled with the other enabled ratios to fill the {}% budget: quota {}. \
+                 Set {} instead.",
+                spec.legacy_env,
+                item.ratio,
+                inputs.budget_percent,
+                if item.enabled {
+                    human(item.quota)
+                } else {
+                    "off on this node".to_string()
+                },
+                spec.ratio_env
+            )),
+            RatioSource::RatioEnv if setting.legacy_bytes > 0 => warnings.push(format!(
+                "{} is deprecated and ignored because {} is set.",
+                spec.legacy_env, spec.ratio_env
+            )),
+            RatioSource::Default | RatioSource::RatioEnv => {}
+        }
+    }
+    if inputs.pool_unbounded {
+        warnings.push(
+            "ZO_MEMORY_CACHE_DATAFUSION_MEMORY_POOL=none leaves every DataFusion pool unbounded; \
+             queries can use more memory than the budget."
+                .to_string(),
+        );
+    }
+    warnings
+}
+
+/// The reasons this allocation cannot start the node.
+fn check(inputs: &BudgetInputs, allocation: &Allocation) -> Vec<String> {
+    if inputs.mem_total == 0 {
+        return vec!["node memory could not be read from the cgroup or the system".to_string()];
+    }
+    let mut reasons = Vec::new();
+    for item in &allocation.items {
+        let spec = item.consumer.spec();
+        let needed = spec.required
+            && spec
+                .enabled_on
+                .holds(inputs.roles, inputs.file_cache_switch);
+        if needed && !item.enabled {
+            reasons.push(format!(
+                "{} cannot be off on this node; set {} above 0",
+                spec.name, spec.ratio_env
+            ));
+        } else if needed
+            && spec.scope == Scope::PerPool
+            && !inputs.pool_unbounded
+            && item.quota < MIN_POOL_SIZE
+        {
+            reasons.push(format!(
+                "each {} gets {}, below the {} minimum; raise ZO_MEMORY_BUDGET_PERCENT or {}",
+                spec.name,
+                human(item.quota),
+                human(MIN_POOL_SIZE),
+                spec.ratio_env
+            ));
+        }
+    }
+    reasons
+}
+
+fn human(bytes: usize) -> String {
+    bytes_to_human_readable(bytes as f64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::resolve_memory_config;
 
-    const MB: usize = 1024 * 1024;
     const GB: usize = 1024 * MB;
-    const CPU_NUM: usize = 4;
     const MERGE_THREADS: usize = 2;
-    const SIZES: [usize; 4] = [512 * MB, 2 * GB, 16 * GB, 64 * GB];
+    const ROLE_SETS: [&str; 9] = [
+        "querier",
+        "ingester",
+        "compactor",
+        "router",
+        "alertmanager",
+        "ingester,querier",
+        "querier,compactor",
+        "compactor,alertmanager",
+        "all",
+    ];
 
-    fn config(node_role: &str, local_mode: bool) -> Config {
-        let mut cfg = Config::default();
-        cfg.common.node_role = node_role.to_string();
-        cfg.common.local_mode = local_mode;
-        cfg.limit.cpu_num = CPU_NUM;
-        cfg.limit.file_merge_thread_num = MERGE_THREADS;
-        cfg
-    }
-
-    fn resolve(mut cfg: Config, mem_total: usize) -> MemoryBudget {
-        resolve_memory_config(&mut cfg, mem_total).unwrap();
-        MemoryBudget::new(Arc::new(cfg))
-    }
-
-    fn budget(node_role: &str, mem_total: usize) -> MemoryBudget {
-        resolve(config(node_role, false), mem_total)
-    }
-
-    fn percent_mb(mem_total: usize, percent: f64, min_mb: usize, max_mb: usize) -> usize {
-        ((mem_total as f64 / MB as f64 * percent) as usize).clamp(min_mb, max_mb) * MB
-    }
-
-    /// Today's defaults, written out from `check_memory_config`.
-    fn expected_quota(
-        consumer: MemoryConsumer,
-        node_role: &str,
-        local_mode: bool,
-        mem: usize,
-    ) -> usize {
-        let file_cache = if local_mode { mem / 4 } else { mem / 2 };
-        match consumer {
-            MemoryConsumer::MemTable => file_cache,
-            MemoryConsumer::DataFusionPool if node_role == "compactor" => mem / MERGE_THREADS,
-            MemoryConsumer::DataFusionPool if local_mode => (mem - file_cache) / 2,
-            MemoryConsumer::DataFusionPool => mem - file_cache,
-            MemoryConsumer::FileMemoryCache => file_cache,
-            MemoryConsumer::FileStatCache | MemoryConsumer::IndexFooterCache => {
-                percent_mb(mem, 0.05, 8, 1024)
-            }
-            MemoryConsumer::MetricsBlocksCache => (mem / MB / 20).clamp(128, 4096) * MB,
-            MemoryConsumer::LabelCache => (mem * 5 / 100).clamp(8 * MB, GB),
-            MemoryConsumer::BloomFooterCache => percent_mb(mem, 0.01, 4, 256),
-            MemoryConsumer::MetricsResultCache => percent_mb(mem, 0.01, 32, 256),
+    fn inputs(node_role: &str, mem_total: usize) -> BudgetInputs {
+        BudgetInputs {
+            mem_total,
+            budget_percent: 80,
+            node_role: node_role.to_string(),
+            roles: NodeRoles::parse(node_role),
+            file_cache_switch: false,
+            merge_threads: MERGE_THREADS,
+            pool_unbounded: false,
+            settings: Default::default(),
         }
     }
 
-    fn enabled(budget: &MemoryBudget) -> Vec<MemoryConsumer> {
-        MemoryConsumer::ALL
-            .into_iter()
-            .filter(|c| budget.is_enabled(*c))
+    fn with(
+        mut inputs: BudgetInputs,
+        consumer: MemoryConsumer,
+        ratio: &str,
+        mb: usize,
+    ) -> BudgetInputs {
+        inputs.settings[consumer as usize] = ConsumerSetting {
+            ratio: ratio.to_string(),
+            legacy_bytes: mb * MB,
+        };
+        inputs
+    }
+
+    fn quota(allocation: &Allocation, consumer: MemoryConsumer) -> usize {
+        allocation.item(consumer).unwrap().quota
+    }
+
+    fn enabled(allocation: &Allocation) -> Vec<MemoryConsumer> {
+        allocation
+            .items
+            .iter()
+            .filter(|i| i.enabled)
+            .map(|i| i.consumer)
             .collect()
     }
 
+    fn reasons(inputs: &BudgetInputs) -> String {
+        allocate(inputs).unwrap_err().reasons.join("; ")
+    }
+
     #[test]
-    fn test_quotas_match_check_memory_config_defaults() {
-        let roles = [
-            ("querier", false),
-            ("ingester", false),
-            ("compactor", false),
-            ("router", false),
-            ("alertmanager", false),
-            ("ingester,querier", false),
-            ("querier,compactor", false),
-            ("all", false),
-            ("all", true),
-        ];
-        for mem in SIZES {
-            for (node_role, local_mode) in roles {
-                let budget = resolve(config(node_role, local_mode), mem);
-                for consumer in MemoryConsumer::ALL {
-                    assert_eq!(
-                        budget.quota(consumer),
-                        expected_quota(consumer, node_role, local_mode, mem),
-                        "{consumer:?} on {node_role} (local {local_mode}) with {mem} bytes"
-                    );
+    fn test_quotas_split_the_budget_by_ratio() {
+        use MemoryConsumer::*;
+        let budget = 16 * GB as u128 * 80 / 100;
+        let share = |ratio: u128, sum: u128| (budget * ratio / sum) as usize;
+        let querier = allocate(&inputs("querier", 16 * GB)).unwrap();
+        assert_eq!(quota(&querier, DataFusionPool), share(80, 102));
+        assert_eq!(quota(&querier, LabelCache), share(5, 102));
+        assert_eq!(quota(&querier, BloomFooterCache), share(1, 102));
+        assert_eq!(quota(&querier, MemTable), 0);
+
+        let ingester = allocate(&inputs("ingester", 16 * GB)).unwrap();
+        assert_eq!(quota(&ingester, MemTable), share(80, 130));
+        assert_eq!(quota(&ingester, DataFusionPool), share(50, 130));
+    }
+
+    #[test]
+    fn test_quotas_sum_to_the_budget_and_every_pool_holds_the_minimum() {
+        for (mem, node_role, file_cache_switch) in [2 * GB, 4 * GB, 16 * GB, 64 * GB]
+            .into_iter()
+            .flat_map(|mem| ROLE_SETS.map(|role| (mem, role)))
+            .flat_map(|(mem, role)| [(mem, role, false), (mem, role, true)])
+        {
+            {
+                let mut case = inputs(node_role, mem);
+                case.file_cache_switch = file_cache_switch;
+                let allocation = allocate(&case).unwrap();
+                let total: usize = allocation
+                    .items
+                    .iter()
+                    .filter(|i| i.enabled)
+                    .map(|i| i.quota * i.pools)
+                    .sum();
+                if enabled(&allocation).is_empty() {
+                    assert_eq!(total, 0, "{node_role}");
+                    continue;
                 }
+                let lost = allocation.budget() - total;
+                assert!(
+                    lost < 2 * MemoryConsumer::ALL.len(),
+                    "{node_role} {mem}: {lost}"
+                );
+                let pool = allocation.item(MemoryConsumer::DataFusionPool).unwrap();
+                assert!(pool.quota >= MIN_POOL_SIZE, "{node_role} {mem}");
             }
         }
     }
@@ -456,16 +812,13 @@ mod tests {
             ("all", all.clone()),
         ];
         for (node_role, expected) in cases {
-            assert_eq!(
-                enabled(&budget(node_role, 16 * GB)),
-                expected,
-                "{node_role}"
-            );
+            let allocation = allocate(&inputs(node_role, 16 * GB)).unwrap();
+            assert_eq!(enabled(&allocation), expected, "{node_role}");
         }
     }
 
     #[test]
-    fn test_file_memory_cache_enabled_by_switch_on_search_nodes() {
+    fn test_file_memory_cache_needs_the_switch_and_a_search_role() {
         for (node_role, expected) in [
             ("querier", true),
             ("alertmanager", true),
@@ -473,107 +826,214 @@ mod tests {
             ("ingester", false),
             ("compactor", false),
         ] {
-            let mut cfg = config(node_role, false);
-            cfg.memory.file_cache_enabled = true;
-            let budget = resolve(cfg, 16 * GB);
-            assert_eq!(
-                budget.is_enabled(MemoryConsumer::FileMemoryCache),
-                expected,
-                "{node_role}"
+            let mut on = inputs(node_role, 16 * GB);
+            on.file_cache_switch = true;
+            let allocation = allocate(&on).unwrap();
+            let item = allocation.item(MemoryConsumer::FileMemoryCache).unwrap();
+            assert_eq!(item.enabled, expected, "{node_role}");
+        }
+        let off = allocate(&inputs("querier", 16 * GB)).unwrap();
+        assert!(!off.item(MemoryConsumer::FileMemoryCache).unwrap().enabled);
+    }
+
+    #[test]
+    fn test_ratio_env_replaces_the_default_and_zero_turns_a_consumer_off() {
+        use MemoryConsumer::*;
+        let base = inputs("querier", 16 * GB);
+        let set = allocate(&with(base.clone(), LabelCache, "17", 0)).unwrap();
+        let label = set.item(LabelCache).unwrap();
+        assert_eq!((label.ratio, label.source), (17, RatioSource::RatioEnv));
+        assert_eq!(
+            quota(&set, LabelCache),
+            (set.budget() as u128 * 17 / 114) as usize
+        );
+
+        let off = allocate(&with(base, LabelCache, "0", 0)).unwrap();
+        assert!(!off.item(LabelCache).unwrap().enabled);
+        assert_eq!(quota(&off, LabelCache), 0);
+        assert_eq!(
+            quota(&off, DataFusionPool),
+            (off.budget() as u128 * 80 / 97) as usize
+        );
+    }
+
+    #[test]
+    fn test_invalid_ratio_or_budget_stops_startup() {
+        let base = inputs("querier", 16 * GB);
+        for ratio in ["abc", "101", "-1", "2.5"] {
+            let reason = reasons(&with(base.clone(), MemoryConsumer::LabelCache, ratio, 0));
+            assert!(
+                reason.contains("ZO_MEMORY_RATIO_LABEL_CACHE"),
+                "{ratio}: {reason}"
             );
         }
-        let off = budget("querier", 16 * GB);
-        assert!(!off.is_enabled(MemoryConsumer::FileMemoryCache));
-        assert_eq!(off.limit(MemoryConsumer::FileMemoryCache), 0);
-    }
-
-    #[test]
-    fn test_total_counts_every_merge_pool_on_compactor_only_nodes() {
-        let compactor = budget("compactor", 16 * GB);
-        assert_eq!(
-            compactor.pools(MemoryConsumer::DataFusionPool),
-            MERGE_THREADS
-        );
-        assert_eq!(compactor.limit(MemoryConsumer::DataFusionPool), 16 * GB);
-        assert_eq!(compactor.total(), 16 * GB + 819 * MB);
-
-        let mixed = budget("querier,compactor", 16 * GB);
-        assert_eq!(mixed.pools(MemoryConsumer::DataFusionPool), 1);
-        assert_eq!(mixed.pools(MemoryConsumer::IndexFooterCache), 1);
-    }
-
-    #[test]
-    fn test_total_is_the_sum_of_enabled_limits() {
-        for mem in SIZES {
-            for node_role in ["querier", "ingester", "compactor", "router", "all"] {
-                let budget = budget(node_role, mem);
-                let expected: usize = enabled(&budget)
-                    .into_iter()
-                    .map(|c| budget.quota(c) * budget.pools(c))
-                    .sum();
-                assert_eq!(budget.total(), expected, "{node_role} with {mem} bytes");
-            }
+        for percent in [0, 201] {
+            let mut bad = base.clone();
+            bad.budget_percent = percent;
+            assert!(
+                reasons(&bad).contains("ZO_MEMORY_BUDGET_PERCENT"),
+                "{percent}"
+            );
         }
+        let mut edge = base;
+        edge.budget_percent = 200;
+        assert!(allocate(&edge).is_ok());
     }
 
     #[test]
-    fn test_explicit_mb_settings_keep_their_meaning() {
-        let mut cfg = config("querier", false);
-        cfg.memory.mem_table_max_size = 1024;
-        cfg.memory.datafusion_pool_size = 2048;
-        cfg.memory.metrics_label_cache_max_size = 100;
-        cfg.memory.metrics_blocks_cache_max_size = 64;
-        cfg.memory.metrics_result_cache_max_size = 10;
-        let budget = resolve(cfg, 16 * GB);
-        assert_eq!(budget.quota(MemoryConsumer::MemTable), GB);
-        assert_eq!(budget.quota(MemoryConsumer::DataFusionPool), 2 * GB);
-        assert_eq!(budget.quota(MemoryConsumer::LabelCache), 100 * MB);
-        assert_eq!(budget.quota(MemoryConsumer::MetricsBlocksCache), 64 * MB);
-        assert_eq!(budget.quota(MemoryConsumer::MetricsResultCache), 32 * MB);
+    fn test_required_consumers_cannot_be_off_where_the_role_needs_them() {
+        use MemoryConsumer::*;
+        let ingester = with(inputs("ingester", 16 * GB), MemTable, "0", 0);
+        assert!(reasons(&ingester).contains("memtable cannot be off"));
+        let querier = with(inputs("querier", 16 * GB), DataFusionPool, "0", 0);
+        assert!(reasons(&querier).contains("datafusion_pool cannot be off"));
+        assert!(allocate(&with(inputs("querier", 16 * GB), MemTable, "0", 0)).is_ok());
+        assert!(allocate(&with(inputs("router", 16 * GB), DataFusionPool, "0", 0)).is_ok());
+    }
 
-        let mut cfg = config("querier", false);
-        cfg.memory.metrics_blocks_cache_max_size = 5;
-        let budget = resolve(cfg, 16 * GB);
-        assert_eq!(budget.quota(MemoryConsumer::MetricsBlocksCache), 0);
-        assert!(!budget.is_enabled(MemoryConsumer::MetricsBlocksCache));
+    #[test]
+    fn test_each_pool_must_hold_the_minimum() {
+        let mut compactor = inputs("compactor", GB);
+        compactor.merge_threads = 4;
+        assert!(reasons(&compactor).contains("below the 256.00 MB minimum"));
+        assert!(allocate(&inputs("querier", 512 * MB)).is_ok());
+        // an ingester pool is 0.8 x 50 / 130 of memory, so 256 MiB needs about 832 MiB
+        assert!(reasons(&inputs("ingester", 800 * MB)).contains("minimum"));
+        assert!(allocate(&inputs("ingester", 900 * MB)).is_ok());
+        let mut unbounded = inputs("ingester", 800 * MB);
+        unbounded.pool_unbounded = true;
+        assert!(allocate(&unbounded).is_ok());
+    }
+
+    #[test]
+    fn test_unreadable_node_memory_stops_startup() {
+        assert!(reasons(&inputs("querier", 0)).contains("node memory could not be read"));
+    }
+
+    #[test]
+    fn test_compactor_only_pool_is_split_per_merge_thread() {
+        let allocation = allocate(&inputs("compactor", 16 * GB)).unwrap();
+        let pool = allocation.item(MemoryConsumer::DataFusionPool).unwrap();
+        let share = (allocation.budget() as u128 * 80 / 85) as usize;
+        assert_eq!(pool.pools, MERGE_THREADS);
+        assert_eq!(pool.quota, share / MERGE_THREADS);
+
+        let mixed = allocate(&inputs("querier,compactor", 16 * GB)).unwrap();
+        assert_eq!(mixed.item(MemoryConsumer::DataFusionPool).unwrap().pools, 1);
+    }
+
+    #[test]
+    fn test_legacy_mb_settings_convert_to_ratios_with_a_warning() {
+        use MemoryConsumer::*;
+        let ingester = inputs("ingester", 28 * GB);
+        let converted = allocate(&with(ingester.clone(), MemTable, "", 22938)).unwrap();
+        let memtable = converted.item(MemTable).unwrap();
+        assert_eq!(memtable.ratio, 80);
+        assert_eq!(memtable.source, RatioSource::LegacyEnv { mb: 22938 });
+        assert_eq!(converted.warnings.len(), 1);
+        assert!(converted.warnings[0].contains("ZO_MEM_TABLE_MAX_SIZE=22938 MB is deprecated"));
+        assert!(converted.warnings[0].contains("Set ZO_MEMORY_RATIO_MEMTABLE instead"));
+
+        let huge = allocate(&with(inputs("ingester", 16 * GB), MemTable, "", 40000)).unwrap();
+        assert_eq!(huge.item(MemTable).unwrap().ratio, 100);
+
+        let tiny = allocate(&with(inputs("querier", 64 * GB), BloomFooterCache, "", 64)).unwrap();
+        assert_eq!(tiny.item(BloomFooterCache).unwrap().ratio, 1);
+
+        let both = allocate(&with(ingester, MemTable, "60", 22938)).unwrap();
+        assert_eq!(both.item(MemTable).unwrap().ratio, 60);
+        assert!(both.warnings[0].contains("ignored because ZO_MEMORY_RATIO_MEMTABLE is set"));
+    }
+
+    #[test]
+    fn test_legacy_metrics_blocks_below_10_mb_turns_the_cache_off() {
+        let querier = inputs("querier", 16 * GB);
+        let off = allocate(&with(
+            querier.clone(),
+            MemoryConsumer::MetricsBlocksCache,
+            "",
+            5,
+        ))
+        .unwrap();
+        assert!(
+            !off.item(MemoryConsumer::MetricsBlocksCache)
+                .unwrap()
+                .enabled
+        );
+        assert!(off.warnings[0].contains("Set ZO_MEMORY_RATIO_METRICS_BLOCKS_CACHE=0 instead"));
+        let on = allocate(&with(querier, MemoryConsumer::MetricsBlocksCache, "", 10)).unwrap();
+        assert!(on.item(MemoryConsumer::MetricsBlocksCache).unwrap().enabled);
+    }
+
+    #[test]
+    fn test_unbounded_pool_is_marked_and_warned() {
+        let mut none = inputs("querier", 16 * GB);
+        none.pool_unbounded = true;
+        let allocation = allocate(&none).unwrap();
+        assert!(allocation.report().contains("per pool, unbounded"));
+        assert!(allocation.warnings[0].contains("unbounded"));
     }
 
     #[test]
     fn test_report_lists_every_consumer_and_the_total() {
-        let report = budget("compactor", 16 * GB).report(|env| env == "ZO_MEM_TABLE_MAX_SIZE");
+        let report = allocate(&inputs("compactor", 16 * GB)).unwrap().report();
         let lines: Vec<&str> = report.lines().collect();
         assert_eq!(lines.len(), MemoryConsumer::ALL.len() + 3);
-        assert!(lines[0].contains("node memory 16.00 GB, roles: compactor"));
+        assert_eq!(
+            lines[0],
+            "Memory budget: node memory 16.00 GB, budget 80% = 12.80 GB, roles: compactor"
+        );
         for (line, consumer) in lines[2..].iter().zip(MemoryConsumer::ALL) {
             assert!(line.trim_start().starts_with(consumer.name()), "{line}");
         }
         let row = |name: &str| *lines.iter().find(|l| l.contains(name)).unwrap();
-        assert!(row("memtable").contains(" no "));
-        assert!(row("memtable").contains(" env "));
-        assert!(row("datafusion_pool").contains("8.00 GB  per pool x2"));
-        assert!(row("datafusion_pool").contains(" default "));
-        assert!(row("index_footer_cache").contains("819.00 MB  process"));
-        assert!(lines[lines.len() - 1].ends_with("16.80 GB  104% of node memory"));
+        assert!(row("memtable").contains(" no "), "{report}");
+        assert!(
+            row("datafusion_pool").contains("6.02 GB  per pool x2"),
+            "{report}"
+        );
+        assert!(row("index_footer_cache").contains("default"), "{report}");
+        assert!(lines[lines.len() - 1].contains("   85 "), "{report}");
+        assert!(
+            lines[lines.len() - 1].ends_with("12.80 GB  80% of node memory"),
+            "{report}"
+        );
+    }
 
-        let querier = budget("querier", 16 * GB).report(|_| false);
-        assert!(querier.ends_with("71% of node memory"), "{querier}");
+    #[test]
+    fn test_budget_error_shows_the_reason_and_the_list() {
+        let error = allocate(&with(
+            inputs("ingester", 16 * GB),
+            MemoryConsumer::MemTable,
+            "0",
+            0,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("invalid memory budget: memtable cannot be off"));
+        assert!(error.contains("Memory budget: node memory 16.00 GB"));
     }
 
     #[test]
     fn test_consumer_specs() {
         use MemoryConsumer::*;
-        let ratio_on = |ratio: DefaultRatio, ingester: bool| match ratio {
-            DefaultRatio::Fixed(ratio) => ratio,
-            DefaultRatio::ByIngester { ingester: on, .. } if ingester => on,
-            DefaultRatio::ByIngester { other, .. } => other,
-        };
+        let ingester = NodeRoles::INGESTER_ONLY;
+        let querier = NodeRoles::parse("querier");
         let cases = [
-            (MemTable, 80, 80, Scope::Process, "ZO_MEM_TABLE_MAX_SIZE"),
+            (
+                MemTable,
+                80,
+                80,
+                Scope::Process,
+                true,
+                "ZO_MEM_TABLE_MAX_SIZE",
+            ),
             (
                 DataFusionPool,
                 80,
                 50,
                 Scope::PerPool,
+                true,
                 "ZO_MEMORY_CACHE_DATAFUSION_MAX_SIZE",
             ),
             (
@@ -581,6 +1041,7 @@ mod tests {
                 50,
                 50,
                 Scope::Process,
+                false,
                 "ZO_MEMORY_CACHE_MAX_SIZE",
             ),
             (
@@ -588,6 +1049,7 @@ mod tests {
                 5,
                 5,
                 Scope::Process,
+                false,
                 "ZO_DATAFUSION_FILE_STAT_CACHE_MAX_SIZE",
             ),
             (
@@ -595,6 +1057,7 @@ mod tests {
                 5,
                 5,
                 Scope::Process,
+                false,
                 "ZO_METRICS_BLOCKS_CACHE_MAX_SIZE",
             ),
             (
@@ -602,6 +1065,7 @@ mod tests {
                 5,
                 5,
                 Scope::Process,
+                false,
                 "ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE",
             ),
             (
@@ -609,6 +1073,7 @@ mod tests {
                 5,
                 5,
                 Scope::Process,
+                false,
                 "ZO_METRICS_LABEL_CACHE_MAX_SIZE",
             ),
             (
@@ -616,6 +1081,7 @@ mod tests {
                 1,
                 1,
                 Scope::Process,
+                false,
                 "ZO_BLOOM_FOOTER_CACHE_MAX_SIZE",
             ),
             (
@@ -623,26 +1089,28 @@ mod tests {
                 1,
                 1,
                 Scope::Process,
+                false,
                 "ZO_METRICS_RESULT_CACHE_MAX_SIZE",
             ),
         ];
         assert_eq!(cases.len(), MemoryConsumer::ALL.len());
-        for ((consumer, on_querier, on_ingester, scope, legacy_env), listed) in
+        for ((consumer, on_querier, on_ingester, scope, required, legacy_env), listed) in
             cases.into_iter().zip(MemoryConsumer::ALL)
         {
             let spec = consumer.spec();
             assert_eq!(consumer, listed);
             assert_eq!(
-                ratio_on(spec.default_ratio, false),
+                spec.default_ratio.resolve(querier),
                 on_querier,
                 "{consumer:?}"
             );
             assert_eq!(
-                ratio_on(spec.default_ratio, true),
+                spec.default_ratio.resolve(ingester),
                 on_ingester,
                 "{consumer:?}"
             );
             assert_eq!(spec.scope, scope, "{consumer:?}");
+            assert_eq!(spec.required, required, "{consumer:?}");
             assert_eq!(spec.legacy_env, legacy_env, "{consumer:?}");
             assert_eq!(
                 spec.ratio_env,

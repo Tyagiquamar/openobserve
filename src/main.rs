@@ -147,10 +147,11 @@ async fn run() -> Result<(), anyhow::Error> {
         "Disk cache max size {}",
         bytes_to_human_readable((cfg.disk_cache.max_size * cfg.disk_cache.bucket_num) as f64),
     );
-    log::info!(
-        "{}",
-        memory_budget::memory_budget().report(memory_budget::env_is_set)
-    );
+    let budget = memory_budget::memory_budget();
+    log::info!("{}", budget.report());
+    for warning in budget.warnings() {
+        log::warn!("{warning}");
+    }
 
     // install ring as the default crypto provider if TLS is enabled
     if cfg.http.tls_enabled || cfg.grpc.tls_enabled {

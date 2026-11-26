@@ -39,8 +39,6 @@ use sha256::digest;
 
 pub use self::memory::Memory;
 use self::memory::check_memory_config;
-#[cfg(test)]
-pub(crate) use self::memory::resolve_memory_config;
 use crate::{
     meta::{
         cluster,
@@ -441,7 +439,7 @@ pub static MEM_TABLE_INDIVIDUAL_STREAMS: Lazy<HashMap<String, usize>> = Lazy::ne
             }
         })
         .collect();
-    let num_mem_tables = get_config().memory.mem_table_bucket_num;
+    let num_mem_tables = get_config().memory.memtable.bucket_num;
     for stream in streams.into_iter() {
         if map.contains_key(&stream) {
             continue;
@@ -4182,6 +4180,10 @@ fn check_limit_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     cfg.limit.real_cpu_num = max(1, sysinfo::get_cpu_limit());
     // limit cpu num by memory, 1 core per 1GB, in case the user only set memory
     // limit on k8s and we detect the whole node's cpu cores
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "caps the cpu count, sizes no memory"
+    )]
     let mem_total = sysinfo::get_memory_limit();
     let cpu_num = if mem_total == 0 {
         cfg.limit.real_cpu_num

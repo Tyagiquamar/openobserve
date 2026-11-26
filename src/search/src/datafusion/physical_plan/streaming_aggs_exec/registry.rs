@@ -179,7 +179,8 @@ impl Default for StreamingAggsCache {
         Self::new(
             config::get_config()
                 .memory
-                .datafusion_streaming_aggs_cache_max_entries,
+                .datafusion
+                .streaming_aggs_max_entries,
         )
     }
 }
