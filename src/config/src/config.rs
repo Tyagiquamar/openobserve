@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+mod memory;
+
 use std::{
     cmp::max,
     collections::BTreeMap,
@@ -35,6 +37,10 @@ use lettre::{
 use serde::{Deserialize, Serialize};
 use sha256::digest;
 
+pub use self::memory::Memory;
+use self::memory::check_memory_config;
+#[cfg(test)]
+pub(crate) use self::memory::resolve_memory_config;
 use crate::{
     meta::{
         cluster,
@@ -180,8 +186,6 @@ pub const SIZE_IN_MB: f64 = 1024.0 * 1024.0;
 pub const GRPC_HTTP2_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024; // 8 MB
 pub const GRPC_HTTP2_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024; // 16 MB
 pub const SIZE_IN_GB: f64 = 1024.0 * 1024.0 * 1024.0;
-const MAX_FILE_SIZE_DEFAULT_CAP: usize = 512 * 1024 * 1024;
-const MAX_FILE_SIZE_DEFAULT_FLOOR: usize = 32 * 1024 * 1024;
 const JOB_RUNTIME_BLOCKING_PER_CPU: usize = 8;
 const JOB_RUNTIME_BLOCKING_FLOOR: usize = 32;
 const JOB_RUNTIME_BLOCKING_CAP: usize = 256;
@@ -2466,6 +2470,16 @@ pub struct Common {
     #[env_config(name = "ZO_DEFAULT_SCRAPE_INTERVAL", default = 15)]
     // Default scrape_interval value 15s
     pub default_scrape_interval: u32,
+    #[env_config(name = "ZO_MEMORY_CIRCUIT_BREAKER_ENABLED", default = false)]
+    pub memory_circuit_breaker_enabled: bool,
+    #[env_config(name = "ZO_MEMORY_CIRCUIT_BREAKER_RATIO", default = 90)]
+    pub memory_circuit_breaker_ratio: usize,
+    #[env_config(
+        name = "ZO_MEMORY_CIRCUIT_BREAKER_RELEASE_RATIO",
+        default = 0,
+        help = "A tripped memory circuit breaker releases only once memory usage drops below this percentage of total memory. 0 means 5 points below ZO_MEMORY_CIRCUIT_BREAKER_RATIO, but not below half of it; it is kept at least 1 point below the trip ratio"
+    )]
+    pub memory_circuit_breaker_release_ratio: usize,
     #[env_config(name = "ZO_DISK_CIRCUIT_BREAKER_ENABLED", default = false)]
     pub disk_circuit_breaker_enabled: bool,
     #[env_config(
@@ -3545,124 +3559,6 @@ pub struct CacheLatestFiles {
     pub download_node_size: i64,
 }
 
-/// Every in-memory cache and buffer setting of a node; `check_memory_config` resolves the sizes.
-#[derive(Serialize, EnvConfig, Default)]
-pub struct Memory {
-    // MB, total data size of memtable in memory
-    #[env_config(name = "ZO_MEM_TABLE_MAX_SIZE", default = 0)]
-    pub mem_table_max_size: usize,
-    #[env_config(
-        name = "ZO_MEM_TABLE_BUCKET_NUM",
-        default = 0,
-        help = "MemTable bucket num, 0 derives it from the memtable budget: ZO_MEM_TABLE_MAX_SIZE / ZO_MAX_FILE_SIZE_IN_MEMORY / 4, between 1 and the cpu num"
-    )]
-    pub mem_table_bucket_num: usize,
-    #[env_config(name = "ZO_MEMORY_CACHE_ENABLED", default = false)]
-    pub file_cache_enabled: bool,
-    // Memory data cache strategy, default is lru, other value is fifo, time_lru
-    #[env_config(name = "ZO_MEMORY_CACHE_STRATEGY", default = "lru")]
-    pub file_cache_strategy: String,
-    // Memory data cache bucket num, multiple bucket means multiple locker, default is 0
-    #[env_config(name = "ZO_MEMORY_CACHE_BUCKET_NUM", default = 0)]
-    pub file_cache_bucket_num: usize,
-    // MB, default is 50% of system memory
-    #[env_config(name = "ZO_MEMORY_CACHE_MAX_SIZE", default = 0)]
-    pub file_cache_max_size: usize,
-    // MB, will skip the cache when a query need cache great than this value, default is 50% of
-    // max_size
-    #[env_config(name = "ZO_MEMORY_CACHE_SKIP_SIZE", default = 0)]
-    pub file_cache_skip_size: usize,
-    // MB, when cache is full will release how many data once time, default is 10% of max_size
-    #[env_config(name = "ZO_MEMORY_CACHE_RELEASE_SIZE", default = 0)]
-    pub file_cache_release_size: usize,
-    #[env_config(name = "ZO_MEMORY_CACHE_GC_SIZE", default = 100)] // MB
-    pub file_cache_gc_size: usize,
-    #[env_config(name = "ZO_MEMORY_CACHE_GC_INTERVAL", default = 60)] // seconds
-    pub file_cache_gc_interval: u64,
-    // Days, files with data older than this will not be downloaded into the cache,
-    // queries read them directly from object storage. default 0 means no limit
-    #[env_config(name = "ZO_MEMORY_CACHE_MAX_AGE_DAYS", default = 0)]
-    pub file_cache_max_age_days: i64,
-    #[env_config(name = "ZO_MEMORY_CACHE_SKIP_DISK_CHECK", default = false)]
-    pub file_cache_skip_disk_check: bool,
-    // MB, default is 50% of system memory
-    #[env_config(name = "ZO_MEMORY_CACHE_DATAFUSION_MAX_SIZE", default = 0)]
-    pub datafusion_pool_size: usize,
-    #[env_config(name = "ZO_MEMORY_CACHE_DATAFUSION_MEMORY_POOL", default = "")]
-    pub datafusion_pool_type: String,
-    #[env_config(
-        name = "ZO_DATAFUSION_FILE_STAT_CACHE_MAX_SIZE",
-        default = 0, // MB, default is 5% of total memory
-        help = "Maximum memory size in MB for the file stat cache. Higher values allow caching more file statistics but increase memory usage."
-    )]
-    pub datafusion_file_stat_cache_max_size: usize,
-    #[env_config(
-        name = "ZO_DATAFUSION_STREAMING_AGGS_CACHE_MAX_ENTRIES",
-        default = 10000,
-        help = "Maximum number of entries in the streaming aggs cache. Higher values increase memory usage but may improve query performance."
-    )]
-    pub datafusion_streaming_aggs_cache_max_entries: usize,
-    #[env_config(
-        name = "ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE",
-        default = 0, // MB, default is 5% of total memory
-        help = "Maximum memory size in MB for the footer cache. Higher values allow caching more file footers but increase memory usage."
-    )]
-    pub inverted_index_footer_cache_max_size: usize,
-    #[env_config(
-        name = "ZO_INVERTED_INDEX_RESULT_CACHE_ENABLED",
-        default = false,
-        help = "Toggle tantivy result cache."
-    )]
-    pub inverted_index_result_cache_enabled: bool,
-    #[env_config(
-        name = "ZO_INVERTED_INDEX_RESULT_CACHE_MAX_ENTRIES",
-        default = 10000,
-        help = "Maximum number of entries in the inverted index result cache. Higher values increase memory usage but may improve query performance."
-    )]
-    pub inverted_index_result_cache_max_entries: usize,
-    #[env_config(
-        name = "ZO_INVERTED_INDEX_RESULT_CACHE_MAX_ENTRY_SIZE",
-        default = 20480, // bytes, default is 20KB
-        help = "Maximum size of a single entry in the inverted index result cache. Higher values increase memory usage but may improve query performance."
-    )]
-    pub inverted_index_result_cache_max_entry_size: usize,
-    #[env_config(
-        name = "ZO_BLOOM_FOOTER_CACHE_MAX_SIZE",
-        default = 0, // MB, default is 1% of total memory, clamped to [32, 256] MB
-        help = "Maximum memory size in MB for the bloom-filter footer cache. The cache holds the suffix bytes of each `.bf` (footer + tail of body) so subsequent prune calls skip the suffix-range GET. `.bf` body bytes are not cached here — they go through the regular file_data cache."
-    )]
-    pub bloom_footer_cache_max_size: usize,
-    // MB; 0 means 5% of total memory, clamped to [8, 1024] MB; bytes after check_memory_config
-    #[env_config(name = "ZO_METRICS_LABEL_CACHE_MAX_SIZE", default = 0)]
-    pub metrics_label_cache_max_size: usize,
-    #[env_config(
-        name = "ZO_METRICS_BLOCKS_CACHE_MAX_SIZE",
-        default = 0,
-        help = "Maximum parsed metrics block metadata cache size in MB; zero uses 5% of node memory clamped to 128-4096 MB, a nonzero value below 10 disables the cache, and 10 or more sets an explicit limit."
-    )]
-    pub metrics_blocks_cache_max_size: usize,
-    // Memory budget in MB for the PromQL result cache index. 0 (default)
-    // means auto: 1% of total memory, clamped to [32, 256] MB.
-    #[env_config(name = "ZO_METRICS_RESULT_CACHE_MAX_SIZE", default = 0)]
-    pub metrics_result_cache_max_size: usize,
-    #[env_config(
-        name = "ZO_MEMORY_QUEUE_MAX_SIZE_MB",
-        default = 64,
-        help = "Aggregate accounted memory limit in MB across all topics for the in-memory queue backend (ZO_QUEUE_STORE=memory)."
-    )]
-    pub queue_max_size: usize,
-    #[env_config(name = "ZO_MEMORY_CIRCUIT_BREAKER_ENABLED", default = false)]
-    pub circuit_breaker_enabled: bool,
-    #[env_config(name = "ZO_MEMORY_CIRCUIT_BREAKER_RATIO", default = 90)]
-    pub circuit_breaker_ratio: usize,
-    #[env_config(
-        name = "ZO_MEMORY_CIRCUIT_BREAKER_RELEASE_RATIO",
-        default = 0,
-        help = "A tripped memory circuit breaker releases only once memory usage drops below this percentage of total memory. 0 means 5 points below ZO_MEMORY_CIRCUIT_BREAKER_RATIO, but not below half of it; it is kept at least 1 point below the trip ratio"
-    )]
-    pub circuit_breaker_release_ratio: usize,
-}
-
 #[derive(Serialize, EnvConfig, Default)]
 pub struct DiskCache {
     #[env_config(name = "ZO_DISK_CACHE_ENABLED", default = true)]
@@ -4231,6 +4127,7 @@ pub fn init() -> Config {
     if let Err(e) = check_memory_config(&mut cfg) {
         panic!("memory cache config error: {e}");
     }
+    check_wal_and_query_config(&mut cfg);
 
     // check disk cache
     if let Err(e) = check_disk_cache_config(&mut cfg) {
@@ -4598,6 +4495,10 @@ fn check_common_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
 
     // check queue store
     check_queue_store_config(cfg)?;
+    cfg.common.memory_circuit_breaker_release_ratio = memory_circuit_breaker_release_ratio(
+        cfg.common.memory_circuit_breaker_ratio,
+        cfg.common.memory_circuit_breaker_release_ratio,
+    );
 
     check_cluster_coordinator_config(cfg)?;
     check_meta_store_config(cfg)?;
@@ -4703,20 +4604,6 @@ fn check_queue_store_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
             "ZO_QUEUE_STORE=memory is only supported in local mode (ZO_LOCAL_MODE=true); it is a process-local, non-durable queue."
         ));
     }
-    if cfg.memory.queue_max_size == 0 {
-        cfg.memory.queue_max_size = 64; // MB
-    }
-    // convert MB to bytes; the config value is bytes after this point
-    cfg.memory.queue_max_size = cfg
-        .memory
-        .queue_max_size
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "ZO_MEMORY_QUEUE_MAX_SIZE_MB is too large: {} MB overflows the byte limit.",
-                cfg.memory.queue_max_size
-            )
-        })?;
     Ok(())
 }
 
@@ -4867,110 +4754,13 @@ fn check_path_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-fn check_memory_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
-    resolve_memory_config(cfg, sysinfo::get_memory_limit())
-}
-
-/// Resolves every memory setting against `mem_total` bytes of node memory.
-pub(crate) fn resolve_memory_config(
-    cfg: &mut Config,
-    mem_total: usize,
-) -> Result<(), anyhow::Error> {
-    cfg.limit.mem_total = mem_total;
-    if cfg.memory.file_cache_max_size == 0 {
-        if cfg.common.local_mode {
-            cfg.memory.file_cache_max_size = mem_total / 4; // 25%
-        } else {
-            cfg.memory.file_cache_max_size = mem_total / 2; // 50%
-        }
-    } else {
-        cfg.memory.file_cache_max_size *= 1024 * 1024;
-    }
-    if cfg.memory.file_cache_skip_size == 0 {
-        // will skip the cache when a query need cache great than this value, default is
-        // 50% of max_size
-        cfg.memory.file_cache_skip_size = cfg.memory.file_cache_max_size / 2;
-    } else {
-        cfg.memory.file_cache_skip_size *= 1024 * 1024;
-    }
-    if cfg.memory.file_cache_release_size == 0 {
-        // when cache is full will release how many data once time, default is 10% of
-        // max_size
-        cfg.memory.file_cache_release_size = cfg.memory.file_cache_max_size / 10;
-    } else {
-        cfg.memory.file_cache_release_size *= 1024 * 1024;
-    }
-    if cfg.memory.file_cache_gc_size == 0 {
-        cfg.memory.file_cache_gc_size = 100 * 1024 * 1024; // 100 MB
-    } else {
-        cfg.memory.file_cache_gc_size *= 1024 * 1024;
-    }
-    if cfg.memory.file_cache_enabled && cfg.memory.file_cache_max_size >= mem_total {
-        return Err(anyhow::anyhow!(
-            "ZO_MEMORY_CACHE_MAX_SIZE is larger than total memory, please set a smaller value"
-        ));
-    }
-    let local_node_role: Vec<cluster::Role> = cfg
-        .common
-        .node_role
-        .clone()
-        .split(',')
-        .map(|s| s.parse().unwrap())
-        .collect();
-    if cfg.memory.datafusion_pool_size == 0 {
-        if local_node_role == [cluster::Role::Compactor] {
-            cfg.memory.datafusion_pool_size = mem_total / cfg.limit.file_merge_thread_num;
-        } else if cfg.common.local_mode {
-            cfg.memory.datafusion_pool_size = (mem_total - cfg.memory.file_cache_max_size) / 2; // 25%
-        } else {
-            cfg.memory.datafusion_pool_size = mem_total - cfg.memory.file_cache_max_size; // 50%
-        }
-    } else {
-        cfg.memory.datafusion_pool_size *= 1024 * 1024;
-    }
-
-    if cfg.memory.file_cache_bucket_num == 0 {
-        cfg.memory.file_cache_bucket_num = cfg.limit.cpu_num;
-    }
-    cfg.memory.file_cache_max_size /= cfg.memory.file_cache_bucket_num;
-    cfg.memory.file_cache_release_size /= cfg.memory.file_cache_bucket_num;
-    cfg.memory.file_cache_gc_size /= cfg.memory.file_cache_bucket_num;
-
-    // for memtable limit check
-    if cfg.memory.mem_table_max_size == 0 {
-        if cfg.common.local_mode {
-            cfg.memory.mem_table_max_size = mem_total / 4; // 25%
-        } else {
-            cfg.memory.mem_table_max_size = mem_total / 2; // 50%
-        }
-    } else {
-        cfg.memory.mem_table_max_size *= 1024 * 1024;
-    }
-    cfg.limit.max_file_size_in_memory = match cfg.limit.max_file_size_in_memory {
-        0 => default_max_file_size(cfg.memory.mem_table_max_size),
-        mb => mb * 1024 * 1024,
-    };
-    cfg.limit.max_file_size_on_disk = match cfg.limit.max_file_size_on_disk {
-        0 => default_max_file_size(cfg.memory.mem_table_max_size),
-        mb => mb * 1024 * 1024,
-    };
-    if cfg.memory.mem_table_bucket_num == 0 {
-        cfg.memory.mem_table_bucket_num = default_mem_table_bucket_num(
-            cfg.memory.mem_table_max_size,
-            cfg.limit.max_file_size_in_memory,
-            cfg.limit.cpu_num,
-        );
-    }
-
-    // wal
+fn check_wal_and_query_config(cfg: &mut Config) {
     if cfg.limit.wal_write_buffer_size < 4096 {
         cfg.limit.wal_write_buffer_size = 4096;
     }
     if cfg.limit.wal_write_queue_size == 0 {
         cfg.limit.wal_write_queue_size = 10000;
     }
-
-    // check query settings
     if cfg.limit.query_group_base_speed == 0 {
         cfg.limit.query_group_base_speed = SIZE_IN_GB as usize;
     } else {
@@ -4984,75 +4774,6 @@ pub(crate) fn resolve_memory_config(
     }
     if cfg.limit.query_default_limit == 0 {
         cfg.limit.query_default_limit = 1000;
-    }
-
-    check_memory_small_cache_config(cfg);
-    cfg.memory.circuit_breaker_release_ratio = memory_circuit_breaker_release_ratio(
-        cfg.memory.circuit_breaker_ratio,
-        cfg.memory.circuit_breaker_release_ratio,
-    );
-    Ok(())
-}
-
-/// Resolves the MB settings of the small caches to bytes; metrics blocks stays in MB.
-fn check_memory_small_cache_config(cfg: &mut Config) {
-    if cfg.memory.inverted_index_footer_cache_max_size == 0 {
-        cfg.memory.inverted_index_footer_cache_max_size =
-            ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.05) as usize).clamp(8, 1024)
-                * (SIZE_IN_MB as usize);
-    } else {
-        cfg.memory.inverted_index_footer_cache_max_size *= SIZE_IN_MB as usize;
-    }
-    if cfg.memory.bloom_footer_cache_max_size == 0 {
-        // 1% of total mem, clamped to [4, 256] MB. Bloom footers are an
-        // order of magnitude smaller than tantivy footers (footer payload
-        // ≈ 24 B per file × 3 fields + per-field header ≈ 7.5 KB per
-        // `.bf`), so the cache holds 4-32 K entries at this size.
-        cfg.memory.bloom_footer_cache_max_size =
-            ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.01) as usize).clamp(4, 256)
-                * (SIZE_IN_MB as usize);
-    } else {
-        cfg.memory.bloom_footer_cache_max_size *= SIZE_IN_MB as usize;
-    }
-
-    if cfg.memory.datafusion_file_stat_cache_max_size == 0 {
-        cfg.memory.datafusion_file_stat_cache_max_size =
-            ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.05) as usize).clamp(8, 1024)
-                * (SIZE_IN_MB as usize);
-    } else {
-        cfg.memory.datafusion_file_stat_cache_max_size *= SIZE_IN_MB as usize;
-    }
-
-    if cfg.memory.metrics_result_cache_max_size == 0 {
-        // 1% of total mem, clamped to [32, 256] MB; the promql result cache
-        // index holds roughly 200 B per entry at this size.
-        cfg.memory.metrics_result_cache_max_size =
-            ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.01) as usize).clamp(32, 256)
-                * (SIZE_IN_MB as usize);
-    } else {
-        if cfg.memory.metrics_result_cache_max_size < 32 {
-            log::warn!("ZO_METRICS_RESULT_CACHE_MAX_SIZE raised to the 32 MB minimum");
-        }
-        cfg.memory.metrics_result_cache_max_size =
-            cfg.memory.metrics_result_cache_max_size.max(32) * (SIZE_IN_MB as usize);
-    }
-    if cfg.memory.metrics_label_cache_max_size == 0 {
-        cfg.memory.metrics_label_cache_max_size =
-            (cfg.limit.mem_total * 5 / 100).clamp(8 * 1024 * 1024, 1024 * 1024 * 1024);
-    } else {
-        cfg.memory.metrics_label_cache_max_size *= SIZE_IN_MB as usize;
-    }
-    cfg.memory.metrics_blocks_cache_max_size = metrics_blocks_cache_size_mb(
-        cfg.memory.metrics_blocks_cache_max_size,
-        cfg.limit.mem_total,
-    );
-}
-
-fn metrics_blocks_cache_size_mb(configured: usize, mem_total: usize) -> usize {
-    match configured {
-        0 => (mem_total / SIZE_IN_MB as usize / 20).clamp(128, 4096),
-        1..=9 => 0,
-        size => size,
     }
 }
 
@@ -5087,22 +4808,6 @@ pub fn deverbatim(path: &Path) -> std::borrow::Cow<'_, str> {
         }
     }
     path.to_string_lossy()
-}
-
-/// A quarter of what the budget holds, so each bucket can keep two full memtables in memory.
-fn default_mem_table_bucket_num(
-    mem_table_max_size: usize,
-    max_file_size_in_memory: usize,
-    cpu_num: usize,
-) -> usize {
-    let by_memory = mem_table_max_size / max_file_size_in_memory.max(1) / 4;
-    by_memory.clamp(1, cpu_num.max(1))
-}
-
-/// A quarter of the memtable budget in whole MB, clamped to 32..512 MB.
-fn default_max_file_size(mem_table_max_size: usize) -> usize {
-    let mb = 1024 * 1024;
-    (mem_table_max_size / 4 / mb * mb).clamp(MAX_FILE_SIZE_DEFAULT_FLOOR, MAX_FILE_SIZE_DEFAULT_CAP)
 }
 
 /// Idle blocking threads pin their allocator heaps, so the cap bounds resident memory after a
@@ -5498,12 +5203,6 @@ fn check_nats_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
 }
 
 fn check_inverted_index_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
-    if cfg.memory.inverted_index_result_cache_max_entries == 0 {
-        cfg.memory.inverted_index_result_cache_max_entries = 10000;
-    }
-    if cfg.memory.inverted_index_result_cache_max_entry_size == 0 {
-        cfg.memory.inverted_index_result_cache_max_entry_size = 20480;
-    }
     if cfg.search.inverted_index_skip_threshold == 0 {
         cfg.search.inverted_index_skip_threshold = 35;
     }
@@ -5688,20 +5387,6 @@ mod tests {
         let printed = format!("{nats:?}");
         assert!(!printed.contains("NATS-PASSWORD-VALUE"), "{printed}");
         assert!(printed.contains("nats:4222"));
-    }
-
-    #[test]
-    fn metrics_blocks_cache_auto_budget_preserves_explicit_limits() {
-        let gib = 1024 * 1024 * 1024;
-        assert_eq!(metrics_blocks_cache_size_mb(0, 2 * gib), 128);
-        assert_eq!(metrics_blocks_cache_size_mb(0, 4 * gib), 204);
-        assert_eq!(metrics_blocks_cache_size_mb(0, 48 * gib), 2457);
-        assert_eq!(metrics_blocks_cache_size_mb(0, 80 * gib), 4096);
-        assert_eq!(metrics_blocks_cache_size_mb(0, 128 * gib), 4096);
-        assert_eq!(metrics_blocks_cache_size_mb(1, 48 * gib), 0);
-        assert_eq!(metrics_blocks_cache_size_mb(9, 48 * gib), 0);
-        assert_eq!(metrics_blocks_cache_size_mb(10, 48 * gib), 10);
-        assert_eq!(metrics_blocks_cache_size_mb(2048, 48 * gib), 2048);
     }
 
     use super::*;
@@ -6116,13 +5801,6 @@ mod tests {
         // Test endpoint URL validation
         cfg.sns.endpoint = "invalid-url".to_string();
         assert!(check_sns_config(&mut cfg).is_err());
-
-        cfg.memory.file_cache_max_size = 1024;
-        cfg.memory.file_cache_release_size = 1024;
-        cfg.memory.file_cache_bucket_num = 1;
-        check_memory_config(&mut cfg).unwrap();
-        assert_eq!(cfg.memory.file_cache_max_size, 1024 * 1024 * 1024);
-        assert_eq!(cfg.memory.file_cache_release_size, 1024 * 1024 * 1024);
 
         cfg.limit.file_push_interval = 0;
         cfg.limit.req_cols_per_record_limit = 0;
@@ -6599,14 +6277,10 @@ mod tests {
     #[test]
     fn test_check_inverted_index_config_defaults() {
         let mut cfg = Config::default();
-        cfg.memory.inverted_index_result_cache_max_entries = 0;
-        cfg.memory.inverted_index_result_cache_max_entry_size = 0;
         cfg.search.inverted_index_skip_threshold = 0;
         cfg.limit.inverted_index_min_token_length = 0;
         cfg.limit.inverted_index_max_token_length = 0;
         check_inverted_index_config(&mut cfg).unwrap();
-        assert_eq!(cfg.memory.inverted_index_result_cache_max_entries, 10000);
-        assert_eq!(cfg.memory.inverted_index_result_cache_max_entry_size, 20480);
         assert_eq!(cfg.search.inverted_index_skip_threshold, 35);
         assert_eq!(cfg.limit.inverted_index_min_token_length, 2);
         assert_eq!(cfg.limit.inverted_index_max_token_length, 64);
@@ -6615,11 +6289,9 @@ mod tests {
     #[test]
     fn test_check_inverted_index_config_preserves_existing() {
         let mut cfg = Config::default();
-        cfg.memory.inverted_index_result_cache_max_entries = 5000;
         cfg.limit.inverted_index_min_token_length = 3;
         cfg.limit.inverted_index_max_token_length = 32;
         check_inverted_index_config(&mut cfg).unwrap();
-        assert_eq!(cfg.memory.inverted_index_result_cache_max_entries, 5000);
         assert_eq!(cfg.limit.inverted_index_min_token_length, 3);
         assert_eq!(cfg.limit.inverted_index_max_token_length, 32);
     }
@@ -6678,25 +6350,6 @@ mod tests {
     }
 
     #[test]
-    fn test_default_mem_table_bucket_num() {
-        let mb = 1024 * 1024;
-        // 32 GB holds 64 memtables of 512 MB; a quarter of that, then the core count caps it
-        assert_eq!(
-            default_mem_table_bucket_num(32 * 1024 * mb, 512 * mb, 64),
-            16
-        );
-        assert_eq!(default_mem_table_bucket_num(32 * 1024 * mb, 512 * mb, 8), 8);
-        assert_eq!(default_mem_table_bucket_num(4 * 1024 * mb, 512 * mb, 28), 2);
-        assert_eq!(default_mem_table_bucket_num(2 * 1024 * mb, 512 * mb, 28), 1);
-        assert_eq!(default_mem_table_bucket_num(4 * 1024 * mb, 128 * mb, 28), 8);
-        // a budget of under four memtables still gets one bucket
-        assert_eq!(default_mem_table_bucket_num(512 * mb, 512 * mb, 28), 1);
-        assert_eq!(default_mem_table_bucket_num(0, 512 * mb, 28), 1);
-        assert_eq!(default_mem_table_bucket_num(32 * 1024 * mb, 0, 28), 28);
-        assert_eq!(default_mem_table_bucket_num(32 * 1024 * mb, 512 * mb, 0), 1);
-    }
-
-    #[test]
     fn test_default_job_runtime_blocking_worker_num() {
         assert_eq!(default_job_runtime_blocking_worker_num(0), 32);
         assert_eq!(default_job_runtime_blocking_worker_num(2), 32);
@@ -6707,47 +6360,6 @@ mod tests {
         assert_eq!(default_job_runtime_blocking_worker_num(16), 128);
         assert_eq!(default_job_runtime_blocking_worker_num(32), 256);
         assert_eq!(default_job_runtime_blocking_worker_num(64), 256);
-    }
-
-    #[test]
-    fn test_default_max_file_size() {
-        let mb = 1024 * 1024;
-        assert_eq!(default_max_file_size(64 * 1024 * mb), 512 * mb);
-        assert_eq!(default_max_file_size(2 * 1024 * mb), 512 * mb);
-        assert_eq!(default_max_file_size(1024 * mb), 256 * mb);
-        assert_eq!(default_max_file_size(512 * mb), 128 * mb);
-        assert_eq!(default_max_file_size(1000 * mb + 123), 250 * mb);
-        assert_eq!(default_max_file_size(64 * mb), 32 * mb);
-        assert_eq!(default_max_file_size(0), 32 * mb);
-    }
-
-    #[test]
-    fn test_check_memory_config_derives_mem_table_sizes() {
-        let mb = 1024 * 1024;
-        let derive = |mem_table_max_size_mb: usize, file_size_mb: usize, bucket_num: usize| {
-            let mut cfg = Config::default();
-            cfg.common.node_role = "all".to_string();
-            cfg.limit.cpu_num = 8;
-            cfg.memory.mem_table_max_size = mem_table_max_size_mb;
-            cfg.limit.max_file_size_in_memory = file_size_mb;
-            cfg.limit.max_file_size_on_disk = file_size_mb;
-            cfg.memory.mem_table_bucket_num = bucket_num;
-            check_memory_config(&mut cfg).unwrap();
-            (
-                cfg.memory.mem_table_bucket_num,
-                cfg.limit.max_file_size_in_memory,
-                cfg.limit.max_file_size_on_disk,
-            )
-        };
-        // 8 GB local mode: 2 GB budget keeps 512 MB files in one bucket
-        assert_eq!(derive(2 * 1024, 0, 0), (1, 512 * mb, 512 * mb));
-        // 4 GB local mode: 1 GB budget shrinks the files so a bucket still holds four
-        assert_eq!(derive(1024, 0, 0), (1, 256 * mb, 256 * mb));
-        assert_eq!(derive(8 * 1024, 0, 0), (4, 512 * mb, 512 * mb));
-        assert_eq!(derive(32 * 1024, 0, 0), (8, 512 * mb, 512 * mb));
-        // explicit values are kept as is
-        assert_eq!(derive(8 * 1024, 256, 3), (3, 256 * mb, 256 * mb));
-        assert_eq!(derive(1024, 512, 0), (1, 512 * mb, 512 * mb));
     }
 
     #[test]
@@ -6814,28 +6426,10 @@ mod tests {
     fn test_check_queue_store_config_memory_requires_local_mode() {
         let mut cfg = Config::default();
         cfg.common.queue_store = "memory".to_string();
-        cfg.memory.queue_max_size = 64;
         cfg.common.local_mode = true;
         check_queue_store_config(&mut cfg).unwrap();
         cfg.common.local_mode = false;
         assert!(check_queue_store_config(&mut cfg).is_err());
-    }
-
-    #[test]
-    fn test_check_queue_store_config_memory_size_validation() {
-        let mut cfg = Config::default();
-        cfg.common.queue_store = "memory".to_string();
-        cfg.common.local_mode = true;
-        // zero falls back to the 64 MB default, converted to bytes
-        cfg.memory.queue_max_size = 0;
-        assert!(check_queue_store_config(&mut cfg).is_ok());
-        assert_eq!(cfg.memory.queue_max_size, 64 * 1024 * 1024);
-        cfg.memory.queue_max_size = usize::MAX;
-        assert!(check_queue_store_config(&mut cfg).is_err());
-        // the config value is converted from MB to bytes during validation
-        cfg.memory.queue_max_size = 32;
-        assert!(check_queue_store_config(&mut cfg).is_ok());
-        assert_eq!(cfg.memory.queue_max_size, 32 * 1024 * 1024);
     }
 
     fn meta_store_cfg(local_mode: bool, meta_store: &str) -> Config {

@@ -109,15 +109,18 @@ impl FileData {
         #[cfg(test)]
         let max_size = self
             .max_size
-            .unwrap_or(get_config().memory.file_cache_max_size);
+            .unwrap_or(per_bucket(get_config().memory.file_cache_max_size));
         #[cfg(not(test))]
-        let max_size = get_config().memory.file_cache_max_size;
+        let max_size = per_bucket(get_config().memory.file_cache_max_size);
         if self.cur_size + data_size >= max_size {
             log::info!("File memory cache is full, can't cache extra {data_size} bytes");
             // cache is full, need release some space
             let need_release_size = min(
                 self.cur_size,
-                max(get_config().memory.file_cache_release_size, data_size * 100),
+                max(
+                    per_bucket(get_config().memory.file_cache_release_size),
+                    data_size * 100,
+                ),
             );
             self.gc(need_release_size).await?;
         }
@@ -144,7 +147,7 @@ impl FileData {
         log::info!(
             "File memory cache start gc {}/{}, need to release {} bytes",
             self.cur_size,
-            get_config().memory.file_cache_max_size,
+            per_bucket(get_config().memory.file_cache_max_size),
             need_release_size
         );
         let mut release_size = 0;
@@ -385,12 +388,14 @@ async fn gc() -> Result<(), anyhow::Error> {
 
     for file in FILES.iter() {
         let r = file.read().await;
-        if r.cur_size + cfg.memory.file_cache_release_size < cfg.memory.file_cache_max_size {
+        if r.cur_size + per_bucket(cfg.memory.file_cache_release_size)
+            < per_bucket(cfg.memory.file_cache_max_size)
+        {
             continue;
         }
         drop(r);
         let mut w = file.write().await;
-        w.gc(cfg.memory.file_cache_gc_size).await?;
+        w.gc(per_bucket(cfg.memory.file_cache_gc_size)).await?;
         drop(w);
     }
 
@@ -404,7 +409,7 @@ pub async fn stats() -> (usize, usize, usize) {
     let mut item_len = 0;
     for file in FILES.iter() {
         let r = file.read().await;
-        total_size += get_config().memory.file_cache_max_size;
+        total_size += per_bucket(get_config().memory.file_cache_max_size);
         used_size += r.size();
         item_len += r.len();
     }
@@ -448,6 +453,11 @@ fn get_bucket_idx(file: &str) -> usize {
     }
 }
 
+/// The configured sizes cover the whole cache; each bucket holds an even share.
+fn per_bucket(total: usize) -> usize {
+    total / get_config().memory.file_cache_bucket_num.max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,7 +479,7 @@ mod tests {
     async fn test_lru_cache_get_file() {
         let mut file_data = FileData::with_cache_strategy_and_max_size(
             "lru",
-            get_config().memory.file_cache_max_size,
+            per_bucket(get_config().memory.file_cache_max_size),
         );
         let file_key = "files/default/logs/memory/2022/10/03/10/6982652937134804993_2_1.parquet";
         let content = Bytes::from("Some text");
@@ -516,7 +526,7 @@ mod tests {
     async fn test_fifo_cache_get_file() {
         let mut file_data = FileData::with_cache_strategy_and_max_size(
             "fifo",
-            get_config().memory.file_cache_max_size,
+            per_bucket(get_config().memory.file_cache_max_size),
         );
         let file_key = "files/default/logs/memory/2022/10/03/10/6982652937134804993_5_1.parquet";
         let content = Bytes::from("Some text");
@@ -556,7 +566,8 @@ mod tests {
 
         // total_size should be equal to max_size * bucket_num
         let cfg = get_config();
-        let expected_total = cfg.memory.file_cache_max_size * cfg.memory.file_cache_bucket_num;
+        let expected_total =
+            per_bucket(cfg.memory.file_cache_max_size) * cfg.memory.file_cache_bucket_num;
         assert_eq!(total_size, expected_total);
     }
 

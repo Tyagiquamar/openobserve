@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use crate::{
-    config::{Config, SIZE_IN_MB, get_config},
+    config::{Config, get_config},
     meta::cluster::Role,
     utils::size::bytes_to_human_readable,
 };
@@ -221,13 +221,9 @@ impl MemoryBudget {
         match consumer {
             MemoryConsumer::MemTable => memory.mem_table_max_size,
             MemoryConsumer::DataFusionPool => memory.datafusion_pool_size,
-            MemoryConsumer::FileMemoryCache => {
-                memory.file_cache_max_size * memory.file_cache_bucket_num
-            }
+            MemoryConsumer::FileMemoryCache => memory.file_cache_max_size,
             MemoryConsumer::FileStatCache => memory.datafusion_file_stat_cache_max_size,
-            MemoryConsumer::MetricsBlocksCache => memory
-                .metrics_blocks_cache_max_size
-                .saturating_mul(SIZE_IN_MB as usize),
+            MemoryConsumer::MetricsBlocksCache => memory.metrics_blocks_cache_max_size,
             MemoryConsumer::IndexFooterCache => memory.inverted_index_footer_cache_max_size,
             MemoryConsumer::LabelCache => memory.metrics_label_cache_max_size,
             MemoryConsumer::BloomFooterCache => memory.bloom_footer_cache_max_size,
@@ -390,7 +386,7 @@ mod tests {
             MemoryConsumer::DataFusionPool if node_role == "compactor" => mem / MERGE_THREADS,
             MemoryConsumer::DataFusionPool if local_mode => (mem - file_cache) / 2,
             MemoryConsumer::DataFusionPool => mem - file_cache,
-            MemoryConsumer::FileMemoryCache => file_cache / CPU_NUM * CPU_NUM,
+            MemoryConsumer::FileMemoryCache => file_cache,
             MemoryConsumer::FileStatCache | MemoryConsumer::IndexFooterCache => {
                 percent_mb(mem, 0.05, 8, 1024)
             }
