@@ -303,10 +303,10 @@ async fn update_memory_budget_metrics() {
         metrics::MEMORY_BUDGET_LIMIT_BYTES
             .with_label_values(&[consumer.name()])
             .set(budget.limit(consumer) as i64);
+        // Taking the child creates DataFusion's series at 0 on nodes that never ran a query.
+        let used_gauge = metrics::MEMORY_BUDGET_USED_BYTES.with_label_values(&[consumer.name()]);
         if let Some(used) = memory_consumer_used_bytes(consumer).await {
-            metrics::MEMORY_BUDGET_USED_BYTES
-                .with_label_values(&[consumer.name()])
-                .set(used as i64);
+            used_gauge.set(used as i64);
         }
     }
 }
