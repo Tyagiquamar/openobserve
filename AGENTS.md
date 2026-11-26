@@ -126,7 +126,7 @@ Applies to every NEW table and column (SQLite and PostgreSQL alike):
   only by a ratio (no byte, MB or entry-count env), and hold its bytes under
   `memory_budget().quota(..)`. Reject it in review otherwise.
 - Never size memory from `cfg.limit.mem_total` or `sysinfo::get_memory_limit`.
-  clippy `disallowed-methods` and `.github/check-mem-total-readers.sh` enforce this.
+  clippy `disallowed-methods` blocks `get_memory_limit`; review blocks `mem_total` readers.
 
 ## Feature-owned internal streams
 
