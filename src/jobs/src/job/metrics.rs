@@ -333,6 +333,12 @@ async fn memory_consumer_used_bytes(consumer: MemoryConsumer) -> Option<usize> {
             infra::bloom::footer_cache::BLOOM_FOOTER_CACHE.memory_size()
         }
         MemoryConsumer::MetricsResultCache => promql_service::search::get_cache_stats().await.2,
+        MemoryConsumer::IndexResultCache => search::tantivy::cache::GLOBAL_CACHE.memory_size(),
+        MemoryConsumer::StreamingAggsCache => {
+            search::datafusion::physical_plan::streaming_aggs_exec::registry::GLOBAL_CACHE
+                .id_cache
+                .memory_size()
+        }
     };
     Some(used)
 }

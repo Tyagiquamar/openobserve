@@ -19,7 +19,7 @@ use serde::Serialize;
 use super::Config;
 use crate::{
     memory_budget::{
-        Allocation, BudgetInputs, ConsumerSetting, MemoryConsumer, NodeRoles, allocate,
+        Allocation, BudgetInputs, ConsumerSetting, MemoryConsumer, NodeRoles, Switches, allocate,
     },
     utils::sysinfo,
 };
@@ -102,11 +102,11 @@ pub struct DataFusion {
     )]
     pub file_stat_max_size: usize,
     #[env_config(
-        name = "ZO_DATAFUSION_STREAMING_AGGS_CACHE_MAX_ENTRIES",
-        default = 10000,
-        help = "Maximum number of entries in the streaming aggs cache. Higher values increase memory usage but may improve query performance."
+        name = "ZO_MEMORY_RATIO_STREAMING_AGGS_CACHE",
+        default = "",
+        help = "Share of the memory budget for the streaming aggs cache metadata (cache file lists and partition plans) on queriers: an integer 0-100. Unset uses 1."
     )]
-    pub streaming_aggs_max_entries: usize,
+    pub streaming_aggs_ratio: String,
 }
 
 #[derive(Serialize, EnvConfig, Default)]
@@ -183,15 +183,15 @@ pub struct IndexCache {
     #[env_config(
         name = "ZO_INVERTED_INDEX_RESULT_CACHE_ENABLED",
         default = false,
-        help = "Toggle tantivy result cache."
+        help = "Cache tantivy index search results on queriers. Resolves to false where the cache gets no quota."
     )]
     pub result_cache_enabled: bool,
     #[env_config(
-        name = "ZO_INVERTED_INDEX_RESULT_CACHE_MAX_ENTRIES",
-        default = 10000,
-        help = "Maximum number of entries in the inverted index result cache. Higher values increase memory usage but may improve query performance."
+        name = "ZO_MEMORY_RATIO_INDEX_RESULT_CACHE",
+        default = "",
+        help = "Share of the memory budget for the inverted index result cache on queriers: an integer 0-100. Unset uses 1."
     )]
-    pub result_cache_max_entries: usize,
+    pub result_cache_ratio: String,
     #[env_config(
         name = "ZO_INVERTED_INDEX_RESULT_CACHE_MAX_ENTRY_SIZE",
         default = 20480, // bytes, default is 20KB
@@ -270,7 +270,7 @@ pub(crate) fn resolve_memory_config(
     cfg.memory.allocation = allocate(&inputs)?;
     resolve_file_cache(&mut cfg.memory, cfg.limit.cpu_num);
     resolve_mem_table(cfg, &inputs);
-    resolve_index_result_cache(&mut cfg.memory.index);
+    resolve_index_result_cache(&mut cfg.memory);
     resolve_queue(&mut cfg.memory.queue)
 }
 
@@ -297,7 +297,10 @@ fn budget_inputs(cfg: &Config) -> BudgetInputs {
         budget_percent: memory.budget_percent,
         node_role: cfg.common.node_role.clone(),
         roles: NodeRoles::parse(&cfg.common.node_role),
-        file_cache_switch: memory.file_cache.enabled,
+        switches: Switches {
+            file_cache: memory.file_cache.enabled,
+            index_result_cache: memory.index.result_cache_enabled,
+        },
         merge_threads: cfg.limit.file_merge_thread_num,
         pool_unbounded: matches!(
             memory.datafusion.pool_type.trim().to_lowercase().as_str(),
@@ -332,6 +335,8 @@ fn consumer_setting(memory: &Memory, consumer: MemoryConsumer) -> ConsumerSettin
         MemoryConsumer::MetricsResultCache => {
             (&memory.metrics.result_ratio, memory.metrics.result_max_size)
         }
+        MemoryConsumer::IndexResultCache => (&memory.index.result_cache_ratio, 0),
+        MemoryConsumer::StreamingAggsCache => (&memory.datafusion.streaming_aggs_ratio, 0),
     };
     ConsumerSetting {
         ratio: ratio.clone(),
@@ -402,10 +407,9 @@ fn memtable_quota_for_file_sizes(allocation: &Allocation, inputs: &BudgetInputs)
     quota_of(&allocation, MemoryConsumer::MemTable)
 }
 
-fn resolve_index_result_cache(index: &mut IndexCache) {
-    if index.result_cache_max_entries == 0 {
-        index.result_cache_max_entries = 10000;
-    }
+fn resolve_index_result_cache(memory: &mut Memory) {
+    let index = &mut memory.index;
+    index.result_cache_enabled = quota_of(&memory.allocation, MemoryConsumer::IndexResultCache) > 0;
     if index.result_cache_max_entry_size == 0 {
         index.result_cache_max_entry_size = 20480;
     }
@@ -490,7 +494,6 @@ mod tests {
         assert_eq!(memory.file_cache.gc_size, 16 * MB);
         assert_eq!(memory.metrics.label_max_size, 100 * MB);
         assert_eq!(memory.queue.max_size, 32 * MB);
-        assert_eq!(memory.index.result_cache_max_entries, 10000);
         assert_eq!(memory.index.result_cache_max_entry_size, 20480);
     }
 
@@ -526,6 +529,30 @@ mod tests {
             cfg.memory.file_cache.ratio = "0".to_string();
         });
         assert!(!zero.memory.file_cache.enabled);
+    }
+
+    #[test]
+    fn test_index_result_cache_switch_resolves_off_where_the_cache_gets_no_quota() {
+        let on = |node_role| {
+            resolved(node_role, |cfg| {
+                cfg.memory.index.result_cache_enabled = true
+            })
+        };
+        let querier = on("querier");
+        assert!(querier.memory.index.result_cache_enabled);
+        assert!(quota(&querier, MemoryConsumer::IndexResultCache) > 0);
+        assert!(!on("ingester").memory.index.result_cache_enabled);
+        let zero = resolved("querier", |cfg| {
+            cfg.memory.index.result_cache_enabled = true;
+            cfg.memory.index.result_cache_ratio = "0".to_string();
+        });
+        assert!(!zero.memory.index.result_cache_enabled);
+        assert!(
+            !resolved("querier", |_| {})
+                .memory
+                .index
+                .result_cache_enabled
+        );
     }
 
     #[test]

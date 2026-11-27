@@ -31,6 +31,7 @@ use crate::common::meta::user::{UserOrgRole, UserRequest};
 
 #[cfg(feature = "enterprise")]
 mod agent_signals;
+mod ai_actions_reaper;
 #[cfg(feature = "enterprise")]
 mod ai_chat_retention;
 mod alert_eval_ledger_reaper;
@@ -345,7 +346,7 @@ async fn get_metering_lock() -> Result<Option<()>, infra::errors::Error> {
     if !LOCAL_NODE.is_scheduler() {
         return Ok(None);
     }
-    use infra::{cluster::get_node_by_uuid, dist_lock};
+    use infra::{cluster::is_node_alive, dist_lock};
 
     let db = infra::db::get_db().await;
     let node = db
@@ -354,7 +355,7 @@ async fn get_metering_lock() -> Result<Option<()>, infra::errors::Error> {
         .ok()
         .unwrap_or_default();
     let node = String::from_utf8_lossy(&node);
-    if !node.is_empty() && LOCAL_NODE.uuid.ne(&node) && get_node_by_uuid(&node).await.is_some() {
+    if !node.is_empty() && LOCAL_NODE.uuid.ne(&node) && is_node_alive(&node).await {
         log::info!("[o2::ENT] metering is locked by node {node}");
         return Ok(None); // other node is processing
     }
@@ -368,8 +369,7 @@ async fn get_metering_lock() -> Result<Option<()>, infra::errors::Error> {
             .ok()
             .unwrap_or_default();
         let node = String::from_utf8_lossy(&node);
-        if !node.is_empty() && LOCAL_NODE.uuid.ne(&node) && get_node_by_uuid(&node).await.is_some()
-        {
+        if !node.is_empty() && LOCAL_NODE.uuid.ne(&node) && is_node_alive(&node).await {
             dist_lock::unlock(&locker).await?;
             return Ok(None); // other node is processing
         }
@@ -871,7 +871,9 @@ pub async fn init() -> Result<(), anyhow::Error> {
         tokio::task::spawn(db::session::watch());
     }
     if LOCAL_NODE.is_ingester() || LOCAL_NODE.is_querier() || LOCAL_NODE.is_scheduler() {
-        tokio::task::spawn(enrichment_data::enrichment_table::runtime::watch());
+        tokio::task::spawn(enrichment_data::enrichment_table::runtime::watch(
+            openobserve_core::pipeline::db::recompile_enrichment_table_readers,
+        ));
     }
 
     tokio::task::yield_now().await;
@@ -1607,6 +1609,7 @@ pub async fn init() -> Result<(), anyhow::Error> {
     alert_transitions_reaper::run();
     query_history_reaper::run();
     public_dashboards_outbox::run();
+    ai_actions_reaper::run();
     // Reconciliation is what makes the rolling window actually roll: the
     // ingest pass only ever ADDS, so without this a 7-day SLO's covered_slices
     // climbs past what its window can hold. Also releases expired budget
@@ -1680,7 +1683,7 @@ pub async fn init() -> Result<(), anyhow::Error> {
         }
     }
 
-    #[cfg(feature = "vectorscan")]
+    #[cfg(feature = "enterprise")]
     {
         tokio::task::spawn(db::re_pattern::watch_patterns());
         tokio::task::spawn(db::re_pattern::watch_pattern_associations());

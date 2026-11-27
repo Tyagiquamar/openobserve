@@ -6,6 +6,7 @@ import { HEATMAP_MAX_ROWS, isHeatmapColorRangeInverted } from "@/utils/dashboard
 import {
   heatmapYBucketError,
   isHeatmapYRangeInverted,
+  isNonNumericYField,
   isNumericYField,
 } from "@/utils/dashboard/heatmapYAxis";
 import { addCommasToNumber } from "@/utils/formatters";
@@ -20,6 +21,7 @@ import {
   Y_AXIS_SCALES,
 } from "@/utils/dashboard/cartesianOptions";
 import { TOOLTIP_SORT_VALUES } from "@/utils/dashboard/tooltipSort";
+import { isOneQueryChart, type OneQueryType } from "@/utils/dashboard/chartTypeGroups";
 import { isAdditiveSizeField, SUNBURST_MAX_LEVELS } from "@/utils/dashboard/convertSunburstData";
 import { STAT_TEXT_MODES } from "@/utils/dashboard/metricOptions";
 import {
@@ -902,16 +904,22 @@ const validatePanelContentByType = (t: TranslateFn, panel: any, errors: string[]
   }
 };
 
-// Only the editor asks for one query; an imported multi-query treemap still loads and draws its first visible query.
-const validateTreemapQueries = (
+const ONE_QUERY_MESSAGES: Readonly<Record<OneQueryType, I18nKey>> = {
+  treemap: "dashboard.utils.treemapOneQuery",
+  funnel: "dashboard.utils.funnelOneQuery",
+};
+
+// Only the editor asks for one query; an imported multi-query panel still loads and draws its first visible query.
+const validateOneQueryChart = (
   t: TranslateFn,
   panel: { type?: string; queries?: { config?: { hide?: boolean } }[] } | null | undefined,
   errors: string[],
 ) => {
-  if (panel?.type !== "treemap") return;
+  const type = panel?.type;
+  if (!isOneQueryChart(type)) return;
   const queries = panel?.queries ?? [];
   if (queries.filter((query) => !query?.config?.hide).length > 1) {
-    errors.push(t("dashboard.utils.treemapOneQuery"));
+    errors.push(t(ONE_QUERY_MESSAGES[type]));
   }
 };
 
@@ -1137,6 +1145,27 @@ const validateHeatmapConfig = (
     );
   }
   if (isHeatmapYRangeInverted(config)) errors.push(t("dashboard.utils.heatmapYRangeInverted"));
+};
+
+/** Why the builder left this query empty on purpose, or null: a box plot summarises its value with min, max and percentiles, which a text column cannot give. */
+export const builderQueryRejection = (
+  t: TranslateFn,
+  panelData: any,
+  query: any,
+): I18nText | null => {
+  const isPromQLMode =
+    panelData?.data?.queryType === "promql" || panelData?.data?.queryType === "promql-builder";
+  if (panelData?.data?.type !== "boxplot" || isPromQLMode || query?.customQuery) return null;
+  return isNonNumericYField(query?.fields?.y?.[0], panelData)
+    ? t("dashboard.utils.boxplotValueNotNumeric")
+    : null;
+};
+
+const validateBoxplotValue = (t: TranslateFn, panelData: any, errors: string[]) => {
+  const rejection = (panelData?.data?.queries ?? [])
+    .map((query: any) => builderQueryRejection(t, panelData, query))
+    .find(Boolean);
+  if (rejection) errors.push(rejection);
 };
 
 // The state timeline stores its own tooltip modes in the same key.
@@ -1416,8 +1445,9 @@ export const validatePanel = (
 
   // Validate panel content based on type
   validatePanelContentByType(t, panelData?.data, errors);
-  validateTreemapQueries(t, panelData?.data, errors);
+  validateOneQueryChart(t, panelData?.data, errors);
   validateHeatmapConfig(t, panelData, errors, isPromQLMode);
+  validateBoxplotValue(t, panelData, errors);
   validateCartesianConfig(t, panelData, errors, isPromQLMode);
   validatePanelTypeConfig(t, panelData, errors);
 

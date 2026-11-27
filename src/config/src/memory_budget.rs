@@ -41,11 +41,13 @@ pub enum MemoryConsumer {
     LabelCache,
     BloomFooterCache,
     MetricsResultCache,
+    IndexResultCache,
+    StreamingAggsCache,
 }
 
 impl MemoryConsumer {
     /// In declaration order, so `consumer as usize` indexes it.
-    pub const ALL: [MemoryConsumer; 9] = [
+    pub const ALL: [MemoryConsumer; 11] = [
         MemoryConsumer::MemTable,
         MemoryConsumer::DataFusionPool,
         MemoryConsumer::FileMemoryCache,
@@ -55,6 +57,8 @@ impl MemoryConsumer {
         MemoryConsumer::LabelCache,
         MemoryConsumer::BloomFooterCache,
         MemoryConsumer::MetricsResultCache,
+        MemoryConsumer::IndexResultCache,
+        MemoryConsumer::StreamingAggsCache,
     ];
 
     pub fn spec(self) -> ConsumerSpec {
@@ -140,6 +144,19 @@ impl MemoryConsumer {
                 legacy_env: "ZO_METRICS_RESULT_CACHE_MAX_SIZE",
                 ..spec
             },
+            MemoryConsumer::IndexResultCache => ConsumerSpec {
+                name: "index_result_cache",
+                default_ratio: DefaultRatio::Fixed(1),
+                enabled_on: EnabledOn::IndexResultCacheSwitch,
+                ratio_env: "ZO_MEMORY_RATIO_INDEX_RESULT_CACHE",
+                ..spec
+            },
+            MemoryConsumer::StreamingAggsCache => ConsumerSpec {
+                name: "streaming_aggs_cache",
+                default_ratio: DefaultRatio::Fixed(1),
+                ratio_env: "ZO_MEMORY_RATIO_STREAMING_AGGS_CACHE",
+                ..spec
+            },
         }
     }
 
@@ -193,10 +210,12 @@ pub enum EnabledOn {
     QueryOrMerge,
     /// `ZO_MEMORY_CACHE_ENABLED`, on the nodes that lead or serve searches.
     FileMemoryCacheSwitch,
+    /// `ZO_INVERTED_INDEX_RESULT_CACHE_ENABLED`, on the nodes that search tantivy indexes.
+    IndexResultCacheSwitch,
 }
 
 impl EnabledOn {
-    pub fn holds(self, roles: NodeRoles, file_cache_switch: bool) -> bool {
+    pub fn holds(self, roles: NodeRoles, switches: Switches) -> bool {
         match self {
             EnabledOn::Ingester => roles.ingester,
             EnabledOn::Querier => roles.querier,
@@ -206,10 +225,18 @@ impl EnabledOn {
                 roles.ingester || roles.querier || roles.compactor || roles.scheduler
             }
             EnabledOn::FileMemoryCacheSwitch => {
-                file_cache_switch && (roles.querier || roles.scheduler)
+                switches.file_cache && (roles.querier || roles.scheduler)
             }
+            EnabledOn::IndexResultCacheSwitch => switches.index_result_cache && roles.querier,
         }
     }
+}
+
+/// The on/off settings that gate a consumer besides the node roles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Switches {
+    pub file_cache: bool,
+    pub index_result_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,10 +300,10 @@ pub struct BudgetInputs {
     pub budget_percent: usize,
     pub node_role: String,
     pub roles: NodeRoles,
-    pub file_cache_switch: bool,
+    pub switches: Switches,
     pub merge_threads: usize,
     pub pool_unbounded: bool,
-    pub settings: [ConsumerSetting; 9],
+    pub settings: [ConsumerSetting; 11],
 }
 
 /// The quota of every consumer on this node, split from one budget by ratio.
@@ -556,10 +583,7 @@ fn split_budget(inputs: &BudgetInputs, chosen: &[(u32, RatioSource)]) -> Allocat
             };
             AllocatedItem {
                 consumer,
-                enabled: ratio > 0
-                    && spec
-                        .enabled_on
-                        .holds(inputs.roles, inputs.file_cache_switch),
+                enabled: ratio > 0 && spec.enabled_on.holds(inputs.roles, inputs.switches),
                 ratio,
                 source,
                 quota: 0,
@@ -648,10 +672,7 @@ fn check(inputs: &BudgetInputs, allocation: &Allocation) -> Vec<String> {
     let mut reasons = Vec::new();
     for item in &allocation.items {
         let spec = item.consumer.spec();
-        let needed = spec.required
-            && spec
-                .enabled_on
-                .holds(inputs.roles, inputs.file_cache_switch);
+        let needed = spec.required && spec.enabled_on.holds(inputs.roles, inputs.switches);
         if needed && !item.enabled {
             reasons.push(format!(
                 "{} cannot be off on this node; set {} above 0",
@@ -702,7 +723,7 @@ mod tests {
             budget_percent: 80,
             node_role: node_role.to_string(),
             roles: NodeRoles::parse(node_role),
-            file_cache_switch: false,
+            switches: Switches::default(),
             merge_threads: MERGE_THREADS,
             pool_unbounded: false,
             settings: Default::default(),
@@ -745,9 +766,9 @@ mod tests {
         let budget = 16 * GB as u128 * 80 / 100;
         let share = |ratio: u128, sum: u128| (budget * ratio / sum) as usize;
         let querier = allocate(&inputs("querier", 16 * GB)).unwrap();
-        assert_eq!(quota(&querier, DataFusionPool), share(80, 102));
-        assert_eq!(quota(&querier, LabelCache), share(5, 102));
-        assert_eq!(quota(&querier, BloomFooterCache), share(1, 102));
+        assert_eq!(quota(&querier, DataFusionPool), share(80, 103));
+        assert_eq!(quota(&querier, LabelCache), share(5, 103));
+        assert_eq!(quota(&querier, BloomFooterCache), share(1, 103));
         assert_eq!(quota(&querier, MemTable), 0);
 
         let ingester = allocate(&inputs("ingester", 16 * GB)).unwrap();
@@ -757,14 +778,17 @@ mod tests {
 
     #[test]
     fn test_quotas_sum_to_the_budget_and_every_pool_holds_the_minimum() {
-        for (mem, node_role, file_cache_switch) in [2 * GB, 4 * GB, 16 * GB, 64 * GB]
+        for (mem, node_role, switch) in [2 * GB, 4 * GB, 16 * GB, 64 * GB]
             .into_iter()
             .flat_map(|mem| ROLE_SETS.map(|role| (mem, role)))
             .flat_map(|(mem, role)| [(mem, role, false), (mem, role, true)])
         {
             {
                 let mut case = inputs(node_role, mem);
-                case.file_cache_switch = file_cache_switch;
+                case.switches = Switches {
+                    file_cache: switch,
+                    index_result_cache: switch,
+                };
                 let allocation = allocate(&case).unwrap();
                 let total: usize = allocation
                     .items
@@ -798,6 +822,7 @@ mod tests {
             LabelCache,
             BloomFooterCache,
             MetricsResultCache,
+            StreamingAggsCache,
         ];
         let mut all = vec![MemTable];
         all.extend(&querier);
@@ -827,13 +852,32 @@ mod tests {
             ("compactor", false),
         ] {
             let mut on = inputs(node_role, 16 * GB);
-            on.file_cache_switch = true;
+            on.switches.file_cache = true;
             let allocation = allocate(&on).unwrap();
             let item = allocation.item(MemoryConsumer::FileMemoryCache).unwrap();
             assert_eq!(item.enabled, expected, "{node_role}");
         }
         let off = allocate(&inputs("querier", 16 * GB)).unwrap();
         assert!(!off.item(MemoryConsumer::FileMemoryCache).unwrap().enabled);
+    }
+
+    #[test]
+    fn test_index_result_cache_needs_the_switch_and_a_querier() {
+        for (node_role, expected) in [
+            ("querier", true),
+            ("all", true),
+            ("alertmanager", false),
+            ("ingester", false),
+            ("compactor", false),
+        ] {
+            let mut on = inputs(node_role, 16 * GB);
+            on.switches.index_result_cache = true;
+            let allocation = allocate(&on).unwrap();
+            let item = allocation.item(MemoryConsumer::IndexResultCache).unwrap();
+            assert_eq!(item.enabled, expected, "{node_role}");
+        }
+        let off = allocate(&inputs("querier", 16 * GB)).unwrap();
+        assert!(!off.item(MemoryConsumer::IndexResultCache).unwrap().enabled);
     }
 
     #[test]
@@ -845,7 +889,7 @@ mod tests {
         assert_eq!((label.ratio, label.source), (17, RatioSource::RatioEnv));
         assert_eq!(
             quota(&set, LabelCache),
-            (set.budget() as u128 * 17 / 114) as usize
+            (set.budget() as u128 * 17 / 115) as usize
         );
 
         let off = allocate(&with(base, LabelCache, "0", 0)).unwrap();
@@ -853,7 +897,7 @@ mod tests {
         assert_eq!(quota(&off, LabelCache), 0);
         assert_eq!(
             quota(&off, DataFusionPool),
-            (off.budget() as u128 * 80 / 97) as usize
+            (off.budget() as u128 * 80 / 98) as usize
         );
     }
 
@@ -1092,6 +1136,8 @@ mod tests {
                 false,
                 "ZO_METRICS_RESULT_CACHE_MAX_SIZE",
             ),
+            (IndexResultCache, 1, 1, Scope::Process, false, ""),
+            (StreamingAggsCache, 1, 1, Scope::Process, false, ""),
         ];
         assert_eq!(cases.len(), MemoryConsumer::ALL.len());
         for ((consumer, on_querier, on_ingester, scope, required, legacy_env), listed) in

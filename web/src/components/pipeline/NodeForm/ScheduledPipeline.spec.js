@@ -171,7 +171,6 @@ describe("ScheduledPipeline Component", () => {
           },
           OTable: true,
           PreviewPromqlQuery: true,
-          O2AIChat: true,
           FullViewContainer: true,
         },
       },
@@ -193,7 +192,6 @@ describe("ScheduledPipeline Component", () => {
           timestamp_column: "_timestamp",
           all_fields_name: "_all",
         },
-        isAiChatEnabled: false,
         organizationData: {
           functions: [
             { name: "avg", description: "Average function", function: "avg(value)" },
@@ -346,12 +344,6 @@ describe("ScheduledPipeline Component", () => {
       await child.collapseFieldList();
       expect(child.collapseFields).toBe(true);
       expect(child.splitterModel).toBe(0);
-    });
-
-    it("handles AI chat toggle", async () => {
-      await child.toggleAIChat();
-      await nextTick();
-      expect(mockStore.dispatch).toHaveBeenCalledWith("setIsAiChatEnabled", true);
     });
 
     it("updates expand states correctly", async () => {
@@ -1146,11 +1138,31 @@ describe("ScheduledPipeline Component", () => {
       expect(typeof child.copyLogToClipboard).toBe("function");
       expect(() => child.copyLogToClipboard({ a: 1 })).not.toThrow();
     });
+  });
 
-    it("sendToAiChat enables the AI chat panel (wired to the timestamp AI button + JsonPreview)", async () => {
-      child.sendToAiChat(JSON.stringify({ a: 1 }), true);
+  describe("row limit note", () => {
+    const note = () => wrapper.find('[data-test="scheduled-pipeline-row-limit-note"]');
+
+    it("shows the configured default limit in SQL mode", async () => {
+      wrapper.unmount();
+      mockStore.state.zoConfig.query_default_limit = 1000;
+      wrapper = mountHarness().w;
+      await flushPromises();
+      expect(note().text()).toBe(
+        "Each run processes at most 1000 rows unless the query sets its own LIMIT.",
+      );
+    });
+
+    it("omits the number when the server does not send a limit", () => {
+      expect(note().text()).toBe(
+        "Each run processes at most the default number of rows unless the query sets its own LIMIT.",
+      );
+    });
+
+    it("is hidden in PromQL mode", async () => {
+      child.tab = "promql";
       await nextTick();
-      expect(mockStore.dispatch).toHaveBeenCalledWith("setIsAiChatEnabled", true);
+      expect(note().exists()).toBe(false);
     });
   });
 });

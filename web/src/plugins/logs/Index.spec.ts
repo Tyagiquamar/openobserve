@@ -302,7 +302,9 @@ vi.mock("@/plugins/traces/metrics/TracesAnalysisDashboard.vue", () => ({
       streamFields: null,
       logSamples: null,
       analysisType: null,
+      initialDimensions: null,
     },
+    emits: ["update:dimensions"],
     template: '<div data-test="drill-down-dashboard-stub"><slot name="header-start" /></div>',
   },
 }));
@@ -1165,11 +1167,6 @@ describe("Logs Index", async () => {
     });
   });
 
-  it("Should emit sendToAiChat event with payload", async () => {
-    wrapper.vm.sendToAiChat({ foo: "bar" });
-    expect(wrapper.emitted("sendToAiChat")?.[0]?.[0]).toEqual({ foo: "bar" });
-  });
-
   it("removeFieldByName should remove matching column_ref and aggr_func entries", () => {
     const cols = [
       { expr: { type: "column_ref", column: "*" } },
@@ -1628,6 +1625,20 @@ describe("Logs Index", async () => {
       expect(data.queryResults.total).toBe(210);
     });
 
+    it("marks the search applied once a Patterns run completes, so an empty result is not 'no query applied'", async () => {
+      const { searchObj } = searchState();
+      searchObj.meta.sqlMode = false;
+      searchObj.data.stream.selectedStream = ["stream1"];
+      searchObj.data.stream.streamLists = [{ label: "stream1", value: "stream1" }];
+      searchObj.data.query = "";
+      searchObj.meta.searchApplied = false;
+
+      await wrapper.vm.extractPatternsForCurrentQuery();
+      await flushPromises();
+
+      expect(searchObj.meta.searchApplied).toBe(true);
+    });
+
     it("consumes the clear-cache flag so the next Search run keeps its cache", async () => {
       const meta = searchState().searchObj.meta;
       meta.clearCache = true;
@@ -1795,6 +1806,23 @@ describe("Logs Index", async () => {
       expect(wrapper.find("#thirdLevel").attributes("style")).toContain("display: none");
     });
 
+    it("hands the picked dimensions back to the dashboard each time it remounts", async () => {
+      await enterDrillDown();
+      const { searchObj } = wrapper.vm;
+      expect(dashboard().props("initialDimensions")).toBeNull();
+
+      dashboard().vm.$emit("update:dimensions", ["service_name", "level"]);
+      await flushPromises();
+      expect(searchObj.meta.drillDownDimensions).toEqual(["service_name", "level"]);
+
+      searchObj.loading = true;
+      await flushPromises();
+      expect(dashboard().exists()).toBe(false);
+      searchObj.loading = false;
+      await flushPromises();
+      expect(dashboard().props("initialDimensions")).toEqual(["service_name", "level"]);
+    });
+
     it("unmounts the dashboard while a search runs so it rebuilds from the new results", async () => {
       await enterDrillDown({ loading: true });
 
@@ -1844,6 +1872,20 @@ describe("Logs Index", async () => {
       expect(wrapper.find('[data-test="logs-drill-down-filter-error-message"]').exists()).toBe(
         true,
       );
+    });
+
+    it("offers the Ask AI chip when the org has no streams", async () => {
+      await enterDrillDown({ withHits: false, selectedStream: [] });
+      wrapper.vm.searchObj.data.stream.streamLists = [];
+      await flushPromises();
+
+      const state = wrapper
+        .findAllComponents({ name: "LogsNoDataState" })
+        .find((c: any) => c.attributes("data-test") === "logs-drill-down-no-streams-in-org-text");
+      // The chip renders nothing while AI is off, so the slot content is what proves it is wired.
+      const [door] = state.vm.$slots["ai-door"]();
+      expect(door.type).toBe(wrapper.vm.$options.components.AiEntryButton);
+      expect(door.props.appearance).toBe("chip");
     });
 
     it("shows the pick-a-stream state when no stream is selected", async () => {
@@ -1942,6 +1984,29 @@ describe("Logs Index", async () => {
       await flushPromises();
 
       expect(dashboard().props("baseFilter")).toBe("level = 'warn'");
+    });
+
+    it("keeps the picked dimensions when the time range changes and the search re-runs", async () => {
+      await enterDrillDown();
+      const { searchObj } = wrapper.vm;
+      wrapper.vm.searchResultRef = null;
+      searchObj.data.datetime.startTime = 10;
+      searchObj.data.datetime.endTime = 20;
+      dashboard().vm.$emit("update:dimensions", ["service_name", "k8s_deployment_name"]);
+      await flushPromises();
+
+      searchObj.data.datetime.startTime = 5;
+      searchObj.data.datetime.endTime = 20;
+      searchObj.loading = true;
+      await flushPromises();
+      searchObj.loading = false;
+      await flushPromises();
+
+      expect(dashboard().props("timeRange")).toEqual({ startTime: 5, endTime: 20 });
+      expect(dashboard().props("initialDimensions")).toEqual([
+        "service_name",
+        "k8s_deployment_name",
+      ]);
     });
 
     it("re-runs the Search tab activation flow on keep-alive reactivation", async () => {

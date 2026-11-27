@@ -34,6 +34,7 @@ use lettre::{
         client::{Tls, TlsParameters},
     },
 };
+use parquet::basic::Compression;
 use serde::{Deserialize, Serialize};
 use sha256::digest;
 
@@ -161,8 +162,18 @@ pub type RwBTreeMap<K, V> = tokio::sync::RwLock<BTreeMap<K, V>>;
 // 156: add alert_incidents.last_detection_at, when a new detection joined a worked case.
 // 157: add alert_incident_alerts.labels and severity, create alert_pair_verdicts, and delete
 //      service_streams rows named by the metric-name label that list no trace stream.
+// 158: create alert_leases.
 // 159: delete org_ai_toolsets rows of the removed cli kind.
-pub const DB_SCHEMA_VERSION: u64 = 159;
+// 160: add first_event_at to ai_chat_turns.
+// 161: org_ai_toolsets health; create ai_grants, ai_actions, ai_access_requests, ai_turn_marks.
+// 162: chat pins, seeds, turn versions, decisions, hide_attachments, ai_chat_feedback/imports.
+// 163: create paid_overage_attribution.
+// 164: create ai_approvals.
+// 165: add agent to ai_chat_turns.
+// 166: add branched_from to ai_chat_sessions.
+// 167: add approval_scope to ai_actions.
+// 168: add oncall_policies.saved_by_person, set once a person saves the ladder.
+pub const DB_SCHEMA_VERSION: u64 = 168;
 pub const DB_SCHEMA_KEY: &str = "/db_schema_version/";
 
 // global version variables
@@ -187,9 +198,6 @@ pub const SIZE_IN_GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const JOB_RUNTIME_BLOCKING_PER_CPU: usize = 8;
 const JOB_RUNTIME_BLOCKING_FLOOR: usize = 32;
 const JOB_RUNTIME_BLOCKING_CAP: usize = 256;
-// The current value is recorded in each tantivy index file (puffin `row_group_size`
-// property) so it can be changed safely without breaking row_id → row_group mapping
-// for older files.
 pub const PARQUET_MAX_ROW_GROUP_SIZE: usize = 128 * 1024;
 pub const PARQUET_FILE_CHUNK_SIZE: usize = 100 * 1024; // 100k, num_rows
 pub const DEFAULT_BLOOM_FILTER_FPP: f64 = 0.01;
@@ -2172,7 +2180,7 @@ pub struct Common {
     /// server legitimately needs to send notifications to itself.
     #[env_config(name = "ZO_SSRF_ALLOW_LOOPBACK", default = false)]
     pub ssrf_allow_loopback: bool,
-    /// Skips SSRF checks and lets any org's VRL call `http_request`, `dns_lookup`, `reverse_dns`.
+    /// Skips SSRF checks on outbound requests; VRL network functions stay disabled regardless.
     #[env_config(name = "ZO_SKIP_SSRF_CHECKS", default = false)]
     pub skip_ssrf_checks: bool,
     /// Comma-separated CIDRs that only send-only destinations may reach; changes need a restart.
@@ -2726,6 +2734,13 @@ impl Common {
 
 #[derive(Serialize, EnvConfig, Default)]
 pub struct Limit {
+    // MB, converted to bytes in check_common_config
+    #[env_config(
+        name = "ZO_RESOURCE_CATALOG_MAX_SIZE",
+        default = 100,
+        help = "Maximum size in MB of the Command K resource catalogs one process keeps in memory; 0 means 100"
+    )]
+    pub resource_catalog_max_size: usize,
     // no need set by environment
     pub cpu_num: usize,
     pub real_cpu_num: usize,
@@ -3006,6 +3021,12 @@ pub struct Limit {
         help = "How long unstarred query history entries are kept, in days. Starred entries are kept until deleted. 0 or less removes the age limit; each user still keeps at most 500 unstarred entries per source (logs, traces, metrics, dbm, profiles), the oldest of that source pruned first. It does not stop collection, ZO_QUERY_HISTORY_ENABLED=false does."
     )]
     pub query_history_retention_days: i64,
+    #[env_config(
+        name = "ZO_AI_ACTIONS_RETENTION_DAYS",
+        default = 90,
+        help = "How long rows of the assistant's action ledger (Activity) are kept, in days. Their before/after snapshots are always cleared once the 24 h undo window passes. 0 or less keeps every row."
+    )]
+    pub ai_actions_retention_days: i64,
     #[env_config(name = "ZO_ALERT_SCHEDULE_TIMEOUT", default = 90)] // seconds
     pub alert_schedule_timeout: i64,
     #[env_config(
@@ -3675,7 +3696,7 @@ pub struct Nats {
     #[env_config(
         name = "ZO_NATS_KV_WATCH_MODULES",
         help = "Set the modules which need to use kv watcher",
-        default = ""
+        default = "/nodes/,/user_sessions/"
     )]
     pub kv_watch_modules: String,
 }
@@ -3873,7 +3894,7 @@ pub struct Pipeline {
     #[env_config(
         name = "ZO_PIPELINE_REMOTE_REQUEST_MAX_RETRY_TIME",
         default = 86400,
-        help = "pipeline exporter client request max retry times, default 1440 minutes(24 hours)， unit is seconds"
+        help = "seconds one export keeps retrying before the file goes back to the retry queue, default 86400 (24 hours)"
     )]
     pub remote_request_max_retry_time: u64,
     #[env_config(
@@ -4418,6 +4439,11 @@ fn check_common_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         cfg.limit.req_cols_per_record_limit = 1000;
     }
 
+    cfg.limit.resource_catalog_max_size = match cfg.limit.resource_catalog_max_size {
+        0 => 100,
+        v => v,
+    }
+    .saturating_mul(SIZE_IN_MB as usize);
     cfg.limit.sourcemap_file_max_size = match cfg.limit.sourcemap_file_max_size {
         0 => 50,
         v => v,
@@ -5184,15 +5210,15 @@ pub fn get_cluster_name() -> String {
 }
 
 #[inline]
-pub fn get_parquet_compression(compression: &str) -> parquet::basic::Compression {
+pub fn get_parquet_compression(compression: &str) -> Compression {
     match compression.to_lowercase().as_str() {
-        "none" | "uncompressed" => parquet::basic::Compression::UNCOMPRESSED,
-        "snappy" => parquet::basic::Compression::SNAPPY,
-        "gzip" => parquet::basic::Compression::GZIP(Default::default()),
-        "brotli" => parquet::basic::Compression::BROTLI(Default::default()),
-        "lz4" | "lz4_raw" => parquet::basic::Compression::LZ4_RAW,
-        "zstd" => parquet::basic::Compression::ZSTD(Default::default()),
-        _ => parquet::basic::Compression::ZSTD(Default::default()),
+        "none" | "uncompressed" => Compression::UNCOMPRESSED,
+        "snappy" => Compression::SNAPPY,
+        "gzip" => Compression::GZIP(Default::default()),
+        "brotli" => Compression::BROTLI(Default::default()),
+        "lz4" | "lz4_raw" => Compression::LZ4_RAW,
+        "zstd" => Compression::ZSTD(Default::default()),
+        _ => Compression::ZSTD(Default::default()),
     }
 }
 
@@ -6059,6 +6085,19 @@ mod tests {
     }
 
     #[test]
+    fn test_resource_catalog_max_size_is_mb_with_zero_as_default() {
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.resource_catalog_max_size, 100 * 1024 * 1024);
+        for (mb, bytes) in [(0, 100 * 1024 * 1024), (7, 7 * 1024 * 1024)] {
+            let mut cfg = Config::init().unwrap();
+            cfg.limit.resource_catalog_max_size = mb;
+            check_common_config(&mut cfg).unwrap();
+            assert_eq!(cfg.limit.resource_catalog_max_size, bytes);
+        }
+    }
+
+    #[test]
     fn test_sourcemap_limits_default_to_bytes() {
         let mut cfg = Config::init().unwrap();
         check_common_config(&mut cfg).unwrap();
@@ -6160,7 +6199,6 @@ mod tests {
 
     #[test]
     fn test_get_parquet_compression() {
-        use parquet::basic::Compression;
         assert_eq!(get_parquet_compression("snappy"), Compression::SNAPPY);
         assert_eq!(
             get_parquet_compression("uncompressed"),
